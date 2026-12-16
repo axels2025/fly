@@ -1,0 +1,1285 @@
+"""The proactive agent loop.
+
+One `run()`:
+  1. build context from the Obsidian vault (goals, rules, journal, sources, programs, awards, leads)
+  2. the planner LLM picks the next actions from a fixed menu
+  3. actions execute: check a source, research on the web, sweep award space, record leads/sources
+  4. deterministic evaluation of award space × points prices → notify per Decision Rules
+  5. everything is written back to the vault (memory for the next run)
+
+Read + notify only: there is deliberately no purchase/booking action.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import traceback
+from pathlib import Path
+
+import frontmatter
+
+from . import (
+    dashboard,
+    fx,
+    itinerary,
+    llm,
+    notify,
+    people,
+    promos,
+    sameflight,
+    seatsaero,
+    secrets,
+    watches,
+    web,
+)
+from .config import ROOT, Settings, load_settings
+from .evaluate import (
+    Candidate,
+    Journey,
+    RoundTrip,
+    band,
+    build_journeys,
+    funding_plan,
+    pair_trips,
+)
+from .vault import Vault, slug
+
+STATE = ROOT / "state"
+MAX_ACTIONS = 6
+MAX_PUSHES_PER_RUN = 3
+EU_HUBS = ["AMS", "FRA", "BER", "BRU", "CDG", "MUC", "ZRH", "VIE", "LHR", "HEL", "CPH", "IST"]
+AU = ["BNE", "SYD", "MEL"]
+
+
+# ---------------------------------------------------------------- helpers
+def comfort_order(journeys: list[Journey], tie: float = 150) -> list[Journey]:
+    """Cheapest first (per direction), but among trips within A$`tie` pp of each other the shorter door-to-door
+    trip goes first. Re-orders only: nothing is dropped, and a much cheaper trip always stays ahead."""
+    def by_time(g: list[Journey]) -> list[Journey]:
+        return sorted(g, key=lambda x: x.minutes if x.minutes is not None else 1e9)
+
+    out: list[Journey] = []
+    for dr in dict.fromkeys(j.direction for j in journeys):
+        group: list[Journey] = []
+        for j in sorted((j for j in journeys if j.direction == dr), key=lambda j: j.total_pp):
+            if group and j.total_pp - group[0].total_pp > tie:
+                out += by_time(group)
+                group = []
+            group.append(j)
+        out += by_time(group)
+    return out
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now()
+
+
+def _parse_dt(v) -> dt.datetime | None:
+    if not v:
+        return None
+    if isinstance(v, dt.datetime):
+        return v
+    if isinstance(v, dt.date):
+        return dt.datetime.combine(v, dt.time())
+    try:
+        return dt.datetime.fromisoformat(str(v))
+    except ValueError:
+        return None
+
+
+def _save(path: Path, post: frontmatter.Post) -> None:
+    post["updated"] = _now().isoformat(timespec="seconds")
+    path.write_text(frontmatter.dumps(post) + "\n", encoding="utf-8")
+
+
+def _state(name: str, default):
+    p = STATE / f"{name}.json"
+    return json.loads(p.read_text()) if p.exists() else default
+
+
+def _set_state(name: str, value) -> None:
+    STATE.mkdir(exist_ok=True)
+    (STATE / f"{name}.json").write_text(json.dumps(value, indent=1, default=str))
+
+
+def _day(d: str) -> str:
+    return dt.date.fromisoformat(str(d)[:10]).strftime("%-d %b")
+
+
+def _short(j: Journey) -> str:
+    progs = "/".join(dict.fromkeys(leg.program.split(" (")[0] for leg in j.legs))
+    return f"{j.start}→{j.end} {_day(j.depart_date)}, {progs}"
+
+
+def bonus_price(program: dict | None, bonus_pct) -> float | None:
+    """Effective A$/1000 of a 'buy miles with X% bonus' sale when the post states no price:
+    the program's normal price ÷ (1 + X/100). None if the normal price is unknown."""
+    try:
+        base, bonus = float((program or {}).get("base_price_aud_per_1000") or 0), float(bonus_pct)
+    except (TypeError, ValueError):
+        return None
+    return round(base / (1 + bonus / 100), 2) if base > 0 and 0 < bonus <= 300 else None
+
+
+def expired(valid_to) -> bool:
+    """True when an offer's end date has passed (old articles are re-found by searches all the time)."""
+    d = _parse_dt(valid_to)
+    return d is not None and d.date() < dt.date.today()
+
+
+def trip_lines(j: Journey, rules: dict | None = None, title: bool = True) -> tuple[list[str], list[str]]:
+    """(always-visible summary, collapsible details) for one journey: real flights when known."""
+    p = j.plan(rules)
+    pts = " + ".join(f"{leg.program} {leg.points_pp:,}" for leg in j.legs) + " pts pp"
+    head = f"**{itinerary.city(j.start)} → {itinerary.city(j.end)}**" if title else ""
+    if p is None:
+        return ([x for x in (head, f"{j.describe()} (flight times not checked yet)") if x], [])
+    summary = [x for x in (f"{head} · {itinerary.headline(p)}" if head else itinerary.headline(p),) if x]
+    if p.warnings:
+        summary.append("⚠️ " + itinerary.flags(p, rules, top=3))
+    details = [*itinerary.lines(p), *(["⚠️ Watch out:"] + [f"• {w}" for w in p.warnings] if p.warnings else []),
+               f"Points: {pts}"]
+    if j.ground_pp:
+        details.append(f"+ ~A${j.ground_pp:,.0f} pp getting there/home ({j.positioning})")
+    return summary, details
+
+
+class Agent:
+    def __init__(self, settings: Settings | None = None, dry_run: bool = False):
+        self.s = settings or load_settings()
+        self.v = Vault(self.s)
+        self.dry_run = dry_run
+        self.log: list[str] = []
+        self.pushes = 0
+
+    # ------------------------------------------------------------ vault views
+    def rules(self) -> dict:
+        return self.v.read("strategy", "Decision Rules").metadata
+
+    def europe_airports(self) -> dict[str, float]:
+        """European airports we can use, with extra A$ pp to get there from the base (Decision Rules)."""
+        m = self.rules().get("europe_airports")
+        return {k: float(v or 0) for k, v in m.items()} if isinstance(m, dict) and m else dict.fromkeys(EU_HUBS, 0.0)
+
+    def au_airports(self) -> dict[str, float]:
+        """Australian/NZ airports we can use, with A$ pp economy positioning from/to Melbourne (Decision Rules)."""
+        m = self.rules().get("au_airports")
+        return {k: float(v or 0) for k, v in m.items()} if isinstance(m, dict) and m else dict.fromkeys(AU, 0.0)
+
+    def endpoints(self, direction: str) -> tuple[set[str], set[str], dict[str, float]]:
+        eu, au = self.europe_airports(), self.au_airports()
+        o, d = (set(au), set(eu)) if direction == "outbound" else (set(eu), set(au))
+        return o, d, {**eu, **au}
+
+    def goals(self) -> list[frontmatter.Post]:
+        return [p for _, p in self.v.list("goal") if p.get("status") == "active"]
+
+    def programs(self) -> dict[str, tuple[Path, frontmatter.Post]]:
+        return {p.stem: (p, post) for p, post in self.v.list("program") if post.get("type") == "program"}
+
+    def sources(self) -> dict[str, tuple[Path, frontmatter.Post]]:
+        return {p.stem: (p, post) for p, post in self.v.list("source") if post.get("type") == "source"}
+
+    def resolve_program(self, name: str | None) -> str | None:
+        """Map a loosely written program name (from the LLM) to the vault's Program note title."""
+        if not name:
+            return None
+        n = name.strip("[] ").lower()
+        titles = list(self.programs())
+        for t in titles:
+            if t.lower() == n:
+                return t
+        hits = [t for t in titles if t.lower().startswith(n) or n.startswith(t.lower().split(" (")[0])]
+        return hits[0] if len(hits) == 1 else None
+
+    def price_aud_per_1000(self, post: frontmatter.Post) -> float | None:
+        promo, valid_to = post.get("buy_price_aud_per_1000"), _parse_dt(post.get("buy_price_valid_to"))
+        if promo and valid_to and valid_to.date() >= dt.date.today():
+            return float(promo)
+        base = post.get("base_price_aud_per_1000")
+        return float(base) if base else None
+
+    def overdue_sources(self) -> list[str]:
+        out = []
+        for title, (_, post) in self.sources().items():
+            last = _parse_dt(post.get("last_checked"))
+            due = last is None or _now() - last > dt.timedelta(hours=post.get("cadence_hours") or 24)
+            if due:
+                out.append(title)
+        return out
+
+    def context(self) -> str:
+        today = dt.date.today()
+        goals = "\n\n".join(f"{p.metadata}\n{p.content[:1200]}" for p in self.goals())
+        rules = self.v.read("strategy", "Decision Rules")
+        journal = ""
+        for d in (today - dt.timedelta(days=2), today - dt.timedelta(days=1), today):
+            p = self.v.root / "Journal" / f"{d}.md"
+            if p.exists():
+                journal += p.read_text()[-3000:]
+        srcs = []
+        for t, (_, post) in self.sources().items():
+            srcs.append(f"- {t} | kind={post.get('kind')} | url={post.get('url') or 'MISSING'} | "
+                        f"last={post.get('last_checked')} | every {post.get('cadence_hours')}h | "
+                        f"yield={post.get('yield_score')}")
+        progs = []
+        for t, (_, post) in self.programs().items():
+            if post.get("tier") in ("A", "B"):
+                progs.append(f"- {t} [tier {post.get('tier')}, owned={post.get('owned')}] "
+                             f"price_aud/1000={self.price_aud_per_1000(post)} "
+                             f"checked={post.get('buy_price_checked')} sells={post.get('sells_points')}")
+        leads = [f"- {p.stem} ({post.get('status')}, {post.get('priority')})"
+                 for p, post in self.v.list("lead") if post.get("status") in ("open", "investigating")]
+        awards = self.v.root / "Awards" / "Award Space Latest.md"
+        award_txt = awards.read_text()[:4000] if awards.exists() else "No award sweep yet."
+        return (f"TODAY: {today}\n\n# GOALS\n{goals}\n\n# DECISION RULES\n{rules.content}\n{rules.metadata}\n\n"
+                f"# OVERDUE SOURCES\n{self.overdue_sources()}\n\n# ALL SOURCES\n" + "\n".join(srcs) +
+                "\n\n# PROGRAMS (tier A/B) — buy prices known so far\n" + "\n".join(progs) +
+                "\n\n# OPEN LEADS\n" + ("\n".join(leads) or "none") +
+                f"\n\n# LATEST AWARD SPACE\n{award_txt}\n\n# RECENT JOURNAL\n{journal or 'empty'}\n"
+                f"\n# CAPABILITIES\nseats.aero key present: {secrets.has('seatsaero', 'api_key')}")
+
+    # ------------------------------------------------------------ planner
+    PLANNER_SYSTEM = """You are the planning brain of 'fly', an agent that finds the cheapest way for 2 people to fly
+business class Melbourne to Europe in April and home in September 2027. Compare full-trip costs for two
+equally across cash, rewards and combinations. Research airline and specialist cash sales, companion fares,
+confirmed upgrades, transfer bonuses, hotel conversions, stopover awards and discounted redemptions. Record
+time-sensitive cash deals with restrictions and source URLs as leads. Never assume seats or pricing. No credit cards.
+You are proactive: decide what to look at next to make progress, using memory (journal, sources, programs, awards).
+Priorities: (1) know award space for 2 in business; (2) know the current price to buy points in each program that
+has that space (base price and any promo, in the program's currency); (3) find promos/bonuses/sales early;
+(4) learn each relevant program's purchase caps (per transaction / per year, per account) and its promo history
+(how often buy-points promos recur and at what price) — purchases are often spread over several promos and
+both travellers' accounts, so cadence knowledge decides 'buy now' vs 'wait'; (5) discover new sources and avenues. Fill missing URLs and missing buy prices via research.
+Available actions (max 6 per run), as JSON objects:
+ {"action":"award_sweep"}                                   -- refresh seats.aero award space (only if key present)
+ {"action":"check_source","source":"<exact source title>"}  -- fetch a source (needs a url) and extract offers
+ {"action":"research","question":"...","purpose":"..."}     -- web search; use to find buy-points prices, promo pages,
+                                                               RSS feeds, sweet spots, taxes/surcharges
+ {"action":"create_lead","title":"...","idea":"...","next_step":"...","priority":"high|medium|low"}
+ {"action":"note","text":"..."}                             -- write an observation to the journal
+Never propose purchases or bookings. Prefer cheap, high-yield actions. Don't repeat research done in the last 2 days
+unless something changed. Return {"thinking":"<2-4 sentences>","actions":[...]}."""
+
+    def plan(self) -> dict:
+        return llm.chat_json(self.s, self.PLANNER_SYSTEM, self.context(), role="planner")
+
+    # ------------------------------------------------------------ actions
+    def act(self, a: dict) -> str:
+        kind = a.get("action")
+        if kind == "award_sweep":
+            return self.award_sweep()
+        if kind == "check_source":
+            return self.check_source(a.get("source", ""))
+        if kind == "research":
+            return self.research(a.get("question", ""), a.get("purpose", ""))
+        if kind == "create_lead":
+            return self.create_lead(a)
+        if kind == "note":
+            return f"note: {a.get('text', '')}"
+        return f"unknown action {kind}"
+
+    def create_lead(self, a: dict) -> str:
+        title = a.get("title", "Untitled lead")[:90]
+        if self.v.read("lead", title) or (self.v.root / "Leads" / "Archive" / f"{slug(title)}.md").exists():
+            return f"lead exists: {title}"
+        self.v.write("lead", title, {"status": "open", "priority": a.get("priority", "medium"),
+                                     "created": _now().isoformat(timespec="seconds")},
+                     f"# {title}\n\n## Idea\n{a.get('idea', '')}\n\n## Next step\n{a.get('next_step', '')}\n")
+        return f"lead created: [[{slug(title)}]]"
+
+    # ---- sources
+    EXTRACT_SYSTEM = """Extract concrete, currently valid frequent-flyer points offers from the page text.
+Only offers relevant to acquiring airline points/miles WITHOUT credit cards (buy points promos, bonus on purchase,
+transfer bonuses from hotel/other programs, hotel points sales, award sales/discounted redemptions, status matches).
+Use EXACT program titles from PROGRAM LIST when possible. Return
+{"offers":[{"program":"...","kind":"buy_points|transfer_bonus|hotel_sale|award_sale|other","headline":"...",
+"bonus_pct":number|null,"discount_pct":number|null,"price_per_1000":number|null,"currency":"AUD|USD|...|null",
+"is_base_price":true|false,"valid_to":"YYYY-MM-DD"|null,"url":"...","details":"1-3 sentences"}]}
+price_per_1000 must be explicitly quoted. Never do arithmetic. Distinguish percentage off from bonus. Use this field and ONLY for
+a cash purchase from the program itself (or its official points sale) that Australian residents can use. NEVER give a
+price for credit-card spend, card-payment platforms (CardUp, ipaymy, PayAll, HeyMax…), bank-point conversions or
+country-restricted schemes: those are not usable here.
+If nothing relevant, return {"offers":[]}."""
+
+    def check_source(self, title: str) -> str:
+        srcs = self.sources()
+        if title not in srcs:
+            return f"no such source: {title}"
+        path, post = srcs[title]
+        if post.get("kind") == "award_availability":
+            return self.award_sweep()
+        url = post.get("feed") or post.get("url")
+        if not url:
+            return f"{title}: no url yet (research needed)"
+        if url.lower().split("?")[0].endswith(".pdf"):
+            post["last_checked"] = _now().isoformat(timespec="seconds")
+            post["cadence_hours"] = 24 * 30  # reference documents rarely change
+            _save(path, post)
+            return f"{title}: PDF reference document, not a promo page (rechecked monthly)"
+        text = web.feed_text(url) if post.get("feed") else web.page_text(url)
+        prog_list = ", ".join(self.programs())
+        data = llm.chat_json(self.s, self.EXTRACT_SYSTEM,
+                             f"PROGRAM LIST: {prog_list}\nSOURCE: {title} ({url})\n\nPAGE TEXT:\n{text}")
+        offers = data.get("offers", [])
+        notes = [self._record_offer(o, url) for o in offers]
+        post["last_checked"] = _now().isoformat(timespec="seconds")
+        y = float(post.get("yield_score") or 0.5)
+        post["yield_score"] = round(0.8 * y + 0.2 * (1.0 if offers else 0.0), 3)
+        _save(path, post)
+        return f"checked {title}: {len(offers)} offers " + ", ".join(n for n in notes if n)
+
+    def _record_offer(self, o: dict, source_url: str) -> str:
+        o["program"] = self.resolve_program(o.get("program")) or o.get("program")
+        title = f"{o.get('program', '?')} — {o.get('headline', 'offer')}"[:100]
+        aud = None
+        derived = False
+        if o.get("kind")=="buy_points" and o.get("price_per_1000"):
+            aud = fx.to_aud(float(o["price_per_1000"]), o.get("currency"))
+        elif o.get("kind") == "buy_points" and o.get("discount_pct"):
+            from .funding import effective
+
+            base = self.programs().get(o["program"], (None, {}))[1].get("base_price_aud_per_1000")
+            if base:
+                aud=effective(float(base),float(o.get("bonus_pct") or 0),float(o["discount_pct"]))
+        elif o.get("kind") == "buy_points" and o.get("bonus_pct"):
+            aud = bonus_price(self.programs().get(o["program"], (None, {}))[1], o["bonus_pct"])
+            derived = aud is not None
+        meta = {"program": f"[[{o.get('program')}]]", "kind": o.get("kind"), "bonus_pct": o.get("bonus_pct"),
+                "price_aud_per_1000": round(aud, 2) if aud else None, "valid_to": o.get("valid_to"),
+                "source": o.get("url") or source_url, "seen": _now().isoformat(timespec="seconds"),
+                "notified": False}
+        if derived:
+            meta["price_note"] = f"derived from the bonus: normal price ÷ (1 + {o['bonus_pct']}%)"
+        if expired(o.get("valid_to")):
+            meta["expired"] = True  # an old article: kept as history, never treated as a live sale
+        existing = self.v.read("offer", title)
+        if existing:
+            meta["first_seen"] = existing.get("first_seen") or existing.get("seen")
+            meta["notified"] = existing.get("notified", False)
+        else:
+            meta["first_seen"] = meta["seen"]
+        self.v.write("offer", title, meta, f"# {title}\n\n{o.get('details', '')}\n\nSource: {meta['source']}\n")
+        if aud:
+            self._update_program_price(o.get("program"), aud, o.get("is_base_price", False),
+                                       o.get("valid_to"), meta["source"])
+        return f"[[{slug(title)}]]"
+
+    def _update_program_price(self, program: str | None, aud_per_1000: float, is_base: bool,
+                              valid_to: str | None, source: str) -> None:
+        progs = self.programs()
+        program = self.resolve_program(program) or program
+        if program not in progs:
+            return
+        path, post = progs[program]
+        stamp = _now().isoformat(timespec="seconds")
+        base = float(post.get("base_price_aud_per_1000") or 0)
+        if not 0 < aud_per_1000 < 500 or (
+            base and not 0.3 * base <= aud_per_1000 <= 1.5 * base
+        ):  # best real sale ever seen ≈ 33% of normal (+200% bonus)
+            self.v.journal(f"⚠️ ignored implausible price for [[{program}]]: A${aud_per_1000:.2f}/1000 outside expected range for "
+                           f"normal A${base:.2f} (probably a credit-card or country-only trick) — {source}")
+            return
+        if valid_to:  # anything with an end date is a promo, whatever the LLM labelled it
+            is_base = False
+        ended = expired(valid_to)
+        if is_base:
+            post["base_price_aud_per_1000"] = round(aud_per_1000, 2)
+        else:
+            hist = list(post.get("promo_history") or [])
+            if not any(h.get("valid_to") == valid_to and abs((h.get("price_aud_per_1000") or 0) - aud_per_1000) < 0.5
+                       for h in hist):
+                hist.append({"seen": stamp[:10], "valid_to": valid_to,
+                             "price_aud_per_1000": round(aud_per_1000, 2), "source": source})
+                post["promo_history"] = hist
+                _save(path, post)
+            current = self.price_aud_per_1000(post)
+            if not _parse_dt(valid_to) or ended or (current is not None and aud_per_1000 >= current and post.get("buy_price_aud_per_1000")):
+                return  # an ended sale only goes into promo_history
+            post["buy_price_aud_per_1000"] = round(aud_per_1000, 2)
+            post["buy_price_valid_to"] = valid_to
+            post["last_promo_seen"] = stamp[:10]
+        post["buy_price_checked"] = stamp
+        post["buy_price_source"] = source
+        post["sells_points"] = True
+        _save(path, post)
+        self.v.journal(f"💲 [[{program}]] price → A${aud_per_1000:.2f}/1000 "
+                       f"({'base' if is_base else 'promo'}, to {valid_to}) — {source}")
+
+    # ---- research
+    RESEARCH_SCHEMA = """{"summary":"...",
+ "program_prices":[{"program":"<exact title from list>","sells_points":true|false,"price_per_1000":number|null,
+   "currency":"USD|AUD|...","is_base_price":true|false,"valid_to":"YYYY-MM-DD"|null,"source_url":"..."}],
+ "purchase_caps":[{"program":"<exact title>","per_transaction":number|null,"per_year":number|null,
+   "note":"per account, posting time, family pooling rules","source_url":"..."}],
+ "past_promos":[{"program":"<exact title>","start":"YYYY-MM-DD","end":"YYYY-MM-DD","bonus_pct":number|null,
+   "price_per_1000":number|null,"currency":"USD|...","source_url":"..."}],
+ "sources (max 4, only pages worth re-checking regularly, not terms/FAQ pages)":[{"title":"<short name>","url":"https://...","feed":"https://... rss or null","kind":"program_promo|blog|
+   award_availability|acquisition","cadence_hours":24,"why":"..."}],
+ "leads (max 2; ONLY concrete actionable next steps, never rules/cautions — those belong in summary)":
+   [{"title":"...","idea":"...","next_step":"...","priority":"high|medium|low"}]}"""
+
+    def research(self, question: str, purpose: str) -> str:
+        if not question:
+            return "research: empty question"
+        q = (
+            f"Context: two Australians want business class Australia<->Europe (Apr 2027 out, Sep 2027 back) "
+            f"at the lowest complete price with cash, points or both, no credit cards. Today is {dt.date.today()}.\n"
+            f"Known program titles: {', '.join(self.programs())}\nQuestion: {question}\nPurpose: {purpose}"
+        )
+        data = llm.research(self.s, q, self.RESEARCH_SCHEMA)
+        out = [f"research: {question[:80]} → {str(data.get('summary', ''))[:300]}"]
+        for pp in data.get("program_prices") or []:
+            prog = pp.get("program")
+            if prog in self.programs() and pp.get("sells_points") is False:
+                path, post = self.programs()[prog]
+                post["sells_points"] = False
+                _save(path, post)
+            if pp.get("price_per_1000"):
+                if pp.get("valid_to") or not pp.get("is_base_price"):
+                    # time-limited promo → keep an Offer note so it shows in digests and history
+                    out.append(self._record_offer({
+                        "program": prog, "kind": "buy_points", "headline": f"buy promo until {pp.get('valid_to')}",
+                        "price_per_1000": pp["price_per_1000"], "currency": pp.get("currency"),
+                        "is_base_price": False, "valid_to": pp.get("valid_to"), "url": pp.get("source_url"),
+                        "details": "Found by web research."}, pp.get("source_url", "")))
+                else:
+                    aud = fx.to_aud(float(pp["price_per_1000"]), pp.get("currency"))
+                    if aud:
+                        self._update_program_price(prog, aud, True, None, pp.get("source_url", ""))
+        for cap in data.get("purchase_caps") or []:
+            if cap.get("program") in self.programs():
+                path, post = self.programs()[cap["program"]]
+                post["buy_cap_per_transaction"] = cap.get("per_transaction") or post.get("buy_cap_per_transaction")
+                post["buy_cap_per_year"] = cap.get("per_year") or post.get("buy_cap_per_year")
+                post["buy_cap_note"] = f"{cap.get('note', '')} ({cap.get('source_url', '')})"
+                _save(path, post)
+                out.append(f"caps {cap['program']}: {cap.get('per_transaction')}/tx, {cap.get('per_year')}/yr")
+        for promo in data.get("past_promos") or []:
+            if promo.get("program") in self.programs():
+                path, post = self.programs()[promo["program"]]
+                hist = list(post.get("promo_history") or [])
+                if not any(h.get("valid_to") == promo.get("end") for h in hist):
+                    aud = (fx.to_aud(float(promo["price_per_1000"]), promo.get("currency"))
+                           if promo.get("price_per_1000") else None)
+                    hist.append({"seen": promo.get("start"), "valid_to": promo.get("end"),
+                                 "bonus_pct": promo.get("bonus_pct"),
+                                 "price_aud_per_1000": round(aud, 2) if aud else None,
+                                 "source": promo.get("source_url")})
+                    post["promo_history"] = sorted(hist, key=lambda h: str(h.get("seen")))
+                    _save(path, post)
+        existing = self.sources()
+        new_sources = 0
+        for src in data.get("sources") or []:
+            title = slug(src.get("title", ""))[:80]
+            if not title or not src.get("url"):
+                continue
+            if title in existing:
+                path, post = existing[title]
+                if not post.get("url"):
+                    post["url"] = src["url"]
+                if src.get("feed") and not post.get("feed"):
+                    post["feed"] = src["feed"]
+                _save(path, post)
+            else:
+                if new_sources >= 4:  # keep the registry lean; yield_score decides what survives
+                    continue
+                new_sources += 1
+                self.v.write("source", title, {"kind": src.get("kind", "blog"), "url": src["url"],
+                                               "feed": src.get("feed"),
+                                               "cadence_hours": src.get("cadence_hours", 24),
+                                               "last_checked": None, "yield_score": 0.5,
+                                               "login_required": False},
+                             f"# {title}\n{src.get('why', '')}\n")
+            out.append(f"source [[{title}]]")
+        for lead in (data.get("leads") or [])[:2]:  # leads are actionable next steps, not rules
+            out.append(self.create_lead(lead))
+        return "; ".join(out)
+
+    # ---- award space
+    def award_sweep(self) -> str:
+        if not secrets.has("seatsaero", "api_key"):
+            return "award_sweep skipped: no seats.aero key"
+        rows: list[dict] = []
+        unknown = []
+        for g in self.goals():
+            stops = g.get("stopovers_ok") or []
+            if g.get("outbound_window"):
+                a, b = [str(x) for x in g["outbound_window"]]
+                orig_set, dest_set, _ = self.endpoints("outbound")
+            elif g.get("return_window"):
+                a, b = [str(x) for x in g["return_window"]]
+                orig_set, dest_set, _ = self.endpoints("return")
+            else:
+                continue
+            # second leg may depart up to 7 days after the window ends
+            b2 = str(dt.date.fromisoformat(b) + dt.timedelta(days=7))
+            for orig, dest, end in [(orig_set, dest_set, b), (orig_set, stops, b), (stops, dest_set, b2)]:
+                if not orig or not dest:
+                    continue
+                # Keep later months from displacing September in a mileage-sorted page limit.
+                cfg = self.s.raw["trip"]
+                from .schedule import window
+
+                primary = window((a, end), cfg["out_month" if g.get("outbound_window") else "back_month"])
+                batches = [(a, end)]
+                if primary:
+                    batches = [primary]
+                    if end > primary[1]:
+                        batches.append((str(dt.date.fromisoformat(primary[1]) + dt.timedelta(days=1)), end))
+                items = []
+                for lo, hi in batches:
+                    items.extend(seatsaero.cached_search(sorted(orig), sorted(dest), lo, hi, max_pages=10))
+                found = seatsaero.business_with_seats(items, pax=g.get("pax", 2),unknown=unknown)
+                seatsaero.save_snapshot(f"{'-'.join(list(orig)[:3])}_{'-'.join(list(dest)[:3])}", found)
+                rows += found
+        _set_state("unknown_seats",unknown)
+        _set_state("awards_latest", rows)
+        cands, unpriced = self._candidates(rows)
+        journeys = self.scored_journeys(cands)
+        pairs = self.round_trips(journeys)
+        _set_state("round_trip_best", [{"total": p.total_pp, "stay": p.stay_days, "stretch": p.bargain_stretch,
+                                        "out": p.out.describe(), "back": p.back.describe()} for p in pairs[:3]])
+        self._write_award_note(rows, journeys, unpriced, pairs)
+        self._mark_source_checked("Seats.aero award search")
+        self._safe(self.compare, "compare")
+        best = {dr: next((j for j in journeys if j.direction == dr), None) for dr in ("outbound", "return")}
+        summary = ", ".join(f"best {dr} ≈ A${j.total_pp:,.0f} pp" for dr, j in best.items() if j)
+        return f"award_sweep: {len(rows)} legs, {len(journeys)} complete journeys; {summary}"
+
+    def _candidates(self, rows: list[dict]):
+        by_source = {post.get("seatsaero_source"): (t, post) for t, (_, post) in self.programs().items()
+                     if post.get("seatsaero_source")}
+        cands, unpriced = [], {}
+        prices={key:self.price_aud_per_1000(post) for key,(_,post) in by_source.items()}
+        for r in rows:
+            prog = by_source.get(r["source"])
+            price = prices.get(r["source"])
+            if price is None and prog:
+                accounts = self.s.raw.get("funding", {}).get(prog[0], [])
+                prices_for_accounts = [
+                    a["value_per_1000"] / a.get("ratio", 1)
+                    for a in accounts
+                    if a.get("eligible") and a.get("value_per_1000") is not None and a.get("ratio", 1) > 0
+                ]
+                prices_for_accounts.extend(
+                    t["per_1000"]
+                    for a in accounts
+                    if a.get("eligible")
+                    for t in a.get("tiers", [])
+                    if t.get("per_1000") and not expired(t.get("until"))
+                )
+                price=min(prices_for_accounts,default=None)
+            if price is None:
+                key = prog[0] if prog else r["source"]
+                if key not in unpriced or r["points_pp"] < unpriced[key]["points_pp"]:
+                    unpriced[key] = r
+                continue
+            tax = prog[1].get("taxes_aud_pp_estimate")
+            cands.append(Candidate(prog[0], f"{r['origin']}-{r['dest']}", r["date"], r["points_pp"], price,
+                                   float(tax) if tax is not None else None, r["seats"], r["airlines"] or "",
+                                   r["id"],updated=r.get("updated") or ""))
+        cands.sort(key=lambda c: c.total_pp)
+        return cands, unpriced
+
+    def _apply_real_taxes(self, journeys, top_n=12):
+        """Screen with the cheapest complete priced option. The comparator retains every option."""
+        from .cash import recent
+        cache = _state("trip_detail_cache", {})
+        now = _now()
+        for i,j in enumerate(journeys):
+            for leg in j.legs:
+                det = cache.get(leg.award_id, {})
+                active = det.get("updated") == leg.updated and recent(
+                    det.get("at"), 12 if det.get("options") else 3, now
+                )
+                if not active:
+                    if i >= top_n or getattr(self, "detail_calls", 0) >= 80:
+                        continue
+                    source_time = _parse_dt(leg.updated)
+                    if (
+                        source_time
+                        and (_now().astimezone() - source_time.astimezone()).total_seconds()
+                        > self.s.raw["trip"]["fresh_hours"] * 3600
+                    ):
+                        continue
+                    self.detail_calls=getattr(self,"detail_calls",0)+1
+                    try:
+                        data = seatsaero.trips(leg.award_id)
+                    except Exception:  # noqa: BLE001, S112 - do not reuse a stale detail
+                        continue
+                    det = {"at": now.isoformat(timespec="seconds"), "updated": leg.updated, "options": []}
+                    for trip in data.get("data", []):
+                        if (
+                            trip.get("Cabin") != "business"
+                            or (trip.get("RemainingSeats") or 0) < 2
+                            or not trip.get("MileageCost")
+                            or trip.get("MixedCabinPct")
+                            or not trip.get("AvailabilitySegments")
+                        ):
+                            continue
+                        opt = itinerary.from_seatsaero_trip(trip)
+                        opt["aud"] = None
+                        if opt["currency"] and opt["taxes"] is not None:
+                            aud=fx.to_aud(opt["taxes"]/100,opt["currency"])
+                            if aud is not None:
+                                opt["aud"] = round(aud, 2)
+                        det["options"].append(opt)
+                    cache[leg.award_id] = det
+                if det.get("options"):
+                    best = min(
+                        det["options"],
+                        key=lambda o: (
+                            o["aud"] is None,
+                            o["points"] * leg.price_aud_per_1000 / 1000 + (o["aud"] or 0),
+                        ),
+                    )
+                    leg.points_pp = int(best["points"])
+                    leg.taxes_aud_pp = best["aud"]
+                    leg.options = [
+                        o for o in det["options"] if (o["points"], o["aud"]) == (best["points"], best["aud"])
+                    ]
+        _set_state("trip_detail_cache", cache)
+        return sorted(journeys, key=lambda j: j.total_pp)
+
+    def compare(self):
+        from .board import publish
+
+        return publish(self)
+
+    def round_trips(self, journeys: list[Journey], limit: int = 15) -> list[RoundTrip]:
+        """Outbound + return pairs that respect the stay rule in Decision Rules (bargains may stretch it)."""
+        r = self.rules()
+        outs = [j for j in journeys if j.direction == "outbound"][:200]
+        backs = [j for j in journeys if j.direction == "return"][:200]
+        return pair_trips(outs, backs, int(r.get("min_stay_days", 150)), int(r.get("max_stay_days", 180)),
+                          int(r.get("max_stay_days", 180)), float(r.get("high_max_aud_pp", 2500)), limit)
+
+    @staticmethod
+    def round_trip_gap(best: dict, rt, lo: int, hi: int, bargain: int = 190, bargain_max: float = 2500) -> str:
+        """Explain why the best round trip costs more than the cheapest outbound + cheapest return."""
+        o, b = best.get("outbound"), best.get("return")
+        if not o or not b or (o.key == rt.out.key and b.key == rt.back.key):
+            return ""
+        total = o.total_pp + b.total_pp
+        if rt.total_pp <= total + 1:
+            return ""
+        stay = (dt.date.fromisoformat(b.depart_date) - dt.date.fromisoformat(o.arrive_date)).days
+        if stay < 0:
+            reason = "The return leaves before the outbound arrives."
+        else:
+            reason = f"Those dates mean {stay} days in Europe ({_day(o.arrive_date)} → {_day(b.depart_date)})"
+            if hi < stay <= bargain:
+                reason += (f": over {hi}. Up to {bargain} is only allowed when the return is a bargain "
+                           f"(≤A${bargain_max:,.0f}), and this one is A${b.total_pp:,.0f}.")
+            else:
+                reason += f", outside the {lo}–{hi}-day stay."
+        return (f"Why not A${total:,.0f} (cheapest out + cheapest return)? {reason} "
+                f"The cheapest pair that fits costs A${rt.total_pp - total:,.0f} pp more.")
+
+    def overview_table(self, journeys: list[Journey] | None = None) -> str:
+        """Best known option per direction: points (award) vs cash, same scale (A$ pp per direction, all-in)."""
+        if journeys is None:
+            journeys = self.scored_journeys()
+        from .cash import is_separate, recent
+
+        cash = {k: v for k, v in _state("cash_best", {}).items() if recent(v.get("at"), 48)}
+        rows = ["| direction | best with points | one-way calendar estimate · unverified |", "|---|---|---|"]
+        for dr, kinds in (("outbound", ("out",)), ("return", ("back",))):
+            j = next((x for x in journeys if x.direction == dr), None)
+            pts = f"A${j.total_pp:,.0f} · {j.describe()}" if j else "—"
+            cands = [(k, v) for k, v in cash.items() if k.split(":")[0] in kinds and not is_separate(v)]
+            if cands:
+                k, v = min(cands, key=lambda kv: kv[1]["per_direction"])
+                c = (f"A${v['per_direction']:,.0f} · {k.split(':')[1]} {v['date']}"
+                     + (" (return ticket, halved)" if k.startswith("rt:") else ""))
+            else:
+                c = "—"
+            rows.append(f"| {dr} | {pts} | {c} |")
+        return "\n".join(rows)
+
+    def funding_info(self) -> dict[str, dict]:
+        return {t: {"cap_year": post.get("buy_cap_per_year"), "balance": post.get("household_balance")}
+                for t, (_, post) in self.programs().items()}
+
+    def _write_award_note(self, rows, journeys: list[Journey], unpriced, pairs: list[RoundTrip] | None = None) -> None:
+        rules = self.rules()
+        parts = [
+            (
+                f"# Award Space Latest\n\nSwept {_now():%Y-%m-%d %H:%M} — {len(rows)} business legs with ≥2 seats.\n"
+                "Indicative estimates only. See [[Trip comparison]] for current matches. Routes include direct Australia↔Europe awards, or a stopover leg + onward leg "
+                "(0–7 days apart). Total = Σ(points × buy price + taxes) per person. Taxes may include estimates or an A$600 placeholder per leg. Plus economy positioning at both ends: Melbourne ↔ the "
+                "Australian/NZ airport, and the European airport ↔ DE/NL/Paris (see `au_airports` and `europe_airports` "
+                "in [[Decision Rules]]).\n"
+            )
+        ]
+        parts.append("\n## Points vs cash — best per direction (A$ pp, all-in)\n" + self.overview_table(journeys)
+                     + "\n\nCash details: [[Cash Fares Latest]].")
+        r = self.rules()
+        parts.append(f"\n## Wider-window estimates · {r.get('min_stay_days',150)}–{r.get('max_stay_days',180)} days\n")
+        parts.append("| total A$ pp | days in Europe | outbound | return |\n|---|---|---|---|")
+        for p in pairs or []:
+            flag = " ⚠️ stretch (bargain)" if p.bargain_stretch else ""
+            parts.append(f"| {p.total_pp:,.0f} | {p.stay_days}{flag} | A${p.out.total_pp:,.0f}: {p.out.describe()} | "
+                         f"A${p.back.total_pp:,.0f}: {p.back.describe()} |")
+        if not pairs:
+            parts.append("| — | | none yet | |")
+        for direction in ("outbound", "return"):
+            js = [j for j in journeys if j.direction == direction][:25]
+            parts.append(f"\n## {direction.title()} — cheapest complete journeys\n")
+            parts.append("| total A$ pp | band | legs | seats | funding (2 pax, 2 accounts) |\n|---|---|---|---|---|")
+            info = self.funding_info()
+            for j in js:
+                legs = "<br>".join(f"{leg.route} {leg.date} · [[{leg.program}]] · {leg.points_pp:,} pts × "
+                                   f"{leg.price_aud_per_1000:.2f} + tax {leg.taxes_aud_pp if leg.taxes_aud_pp is not None else '~600'}"
+                                   f" · {leg.airlines}" for leg in j.legs)
+                if j.ground_pp:
+                    legs += f"<br>+ A${j.ground_pp:,.0f} pp positioning ({j.positioning})"
+                seats = min(leg.seats for leg in j.legs)
+                fund = "<br>".join(f.line() for f in funding_plan(j, info))
+                parts.append(f"| {j.total_pp:,.0f} | {band(j.total_pp, rules) or '—'} | {legs} | {seats} | {fund} |")
+        for direction in ("outbound", "return"):
+            parts.append(f"\n## {direction.title()} — actual flights of the top 5 (local times)\n")
+            for n, j in enumerate([j for j in journeys if j.direction == direction][:5], 1):
+                p = j.plan(rules)
+                parts.append(f"### {n}. ≈ A${j.total_pp:,.0f} pp · {itinerary.city(j.start)} → {itinerary.city(j.end)}")
+                if p is None:
+                    parts.append("Flight times not checked yet.\n")
+                    continue
+                parts.append(itinerary.headline(p) + (f"\n⚠️ {' · '.join(p.warnings)}" if p.warnings else "")
+                             + "\n\n" + itinerary.table(p) + "\n")
+        parts.append("\n## Space found but buy price unknown (research these!)\n| program | cheapest points pp | route | date |\n|---|---|---|---|")
+        for k, r in sorted(unpriced.items(), key=lambda kv: kv[1]["points_pp"]):
+            parts.append(f"| {k} | {r['points_pp']:,} | {r['origin']}-{r['dest']} | {r['date']} |")
+        p = self.v.root / "Awards" / "Award Space Latest.md"
+        p.parent.mkdir(exist_ok=True)
+        p.write_text(f"---\ntype: awards\nupdated: {_now().isoformat(timespec='seconds')}\n---\n" + "\n".join(parts) + "\n")
+
+    def _mark_source_checked(self, title: str) -> None:
+        src = self.sources().get(title)
+        if src:
+            src[1]["last_checked"] = _now().isoformat(timespec="seconds")
+            _save(*src)
+
+    # ------------------------------------------------------------ notifications
+    def same_flight_ref(self, j=None, rt=None):
+        return sameflight.exact(
+            _state("cash_verified", {}).values(), [j] if j else [rt.out, rt.back], self.s.raw["trip"]["fresh_hours"]
+        )
+
+    def _push(self, title: str, msg: str, priority: str) -> None:
+        if self.dry_run:
+            return
+        self.v.journal(f"📣 push ({priority}): {title} — {notify.plain(msg)}")
+        try:
+            failed = notify.send(self.s, title, msg, priority=priority, tags=["airplane"])
+        except RuntimeError:
+            # All channels failed. Do not consume the dedupe key unless a retry succeeds.
+            failed = notify.send(self.s, title, msg, priority=priority, tags=["airplane"])
+        if failed:
+            providers = [e.split(":", 1)[0] for e in failed]
+            retry = Settings({**self.s.raw, "notify": {**self.s.notify, "providers": providers}}, self.s.root)
+            try:
+                failed = notify.send(retry, title, msg, priority=priority, tags=["airplane"])
+            except RuntimeError:
+                self.v.journal(f"Delivery failed twice on {', '.join(providers)}. Other channels delivered.")
+        self.pushes += 1
+
+    def scored_journeys(self, cands: list[Candidate] | None = None, per_route_limit: int = 3) -> list[Journey]:
+        """All complete journeys, both directions, with the top ones verified against seats.aero trip detail."""
+        if cands is None:
+            cands, _ = self._candidates(_state("awards_latest", []))
+        journeys = []
+        for g in self.goals():
+            direction = "outbound" if g.get("outbound_window") else "return"
+            o, d, ground = self.endpoints(direction)
+            built = build_journeys(
+                cands,
+                o,
+                d,
+                set(g.get("stopovers_ok") or []),
+                direction,
+                per_route_limit=per_route_limit,
+                ground=ground,
+            )
+            journeys += built
+        cfg = self.s.raw["trip"]
+        # Include fresh direct and gateway awards even if their other half is only available for cash.
+        if cands and not getattr(self, "seeded", False):
+            self.seeded = True
+            au, eu = self.au_airports(), self.europe_airports()
+            fresh = []
+            now_utc = dt.datetime.now(dt.UTC)
+            for c in cands:
+                stamp = _parse_dt(c.updated)
+                if (
+                    not stamp
+                    or stamp.tzinfo is None
+                    or not 0 <= (now_utc - stamp).total_seconds() <= cfg["fresh_hours"] * 3600
+                ):
+                    continue
+                start, end = c.route.split("-")
+                if c.date.startswith(cfg["out_month"]) and (start in au or end in eu):
+                    dr = "outbound"
+                elif c.date.startswith(cfg["back_month"]) and (start in eu or end in au):
+                    dr = "return"
+                else:
+                    continue
+                position = sum(au.get(k, eu.get(k, 0)) for k in (start, end))
+                fresh.append(Journey(dr, [c], position))
+            for dr in ("outbound", "return"):
+                ordered = sorted((j for j in fresh if j.direction == dr), key=lambda j: j.total_pp)
+                groups = {}
+                for j in ordered:
+                    groups.setdefault(j.legs[0].route, []).append(j)
+                ranked = sorted(
+                    ((i, j.total_pp, j) for group in groups.values() for i, j in enumerate(group)),
+                    key=lambda x: x[:2],
+                )
+                self._apply_real_taxes([x[-1] for x in ranked[:12]], 12)
+
+        def priority(j):
+            month = cfg["out_month" if j.direction == "outbound" else "back_month"]
+            return (not j.depart_date.startswith(month), j.total_pp)
+
+        journeys.sort(key=priority)
+        # verify the leading journeys per direction; repeat because corrected points can let an unchecked trip rise
+        for _ in range(2):
+            journeys = [j for dr in ("outbound", "return")
+                        for j in self._apply_real_taxes(sorted([j for j in journeys if j.direction == dr],key=priority), 20)]
+        # award dates can look connectable but aren't (the onward flight leaves before you land): impossible, drop
+        journeys = [j for j in journeys if j.workable]
+        journeys.sort(key=lambda j: j.total_pp)
+        return sorted(comfort_order(journeys, itinerary.comfort_rules(self.rules())["tie_aud_pp"]),key=lambda j:priority(j)[0])
+
+    def best_journeys(self, top: int = 5) -> dict[str, list[Journey]]:
+        """Cheapest complete journeys per direction from the latest award sweep, at current point prices."""
+        js = self.scored_journeys(per_route_limit=10)
+        return {dr: [j for j in js if j.direction == dr] for dr in ("outbound", "return")}
+
+    def assess_offers(self, offers: list[tuple[Path, frontmatter.Post]]) -> list[dict]:
+        """Deterministic verdict per program: does this offer get us a business seat under the green target?"""
+        rules = self.rules()
+        progs = self.programs()
+        journeys = self.best_journeys()
+        by_prog: dict[str, list[str]] = {}
+        for p, post in offers:
+            raw = str(post.get("program") or "").strip("[]") or p.stem.split(" — ")[0]
+            name = self.resolve_program(raw) or raw
+            by_prog.setdefault(name, []).append(p.stem)
+        out = []
+        for name, titles in by_prog.items():
+            post = progs.get(name, (None, None))[1]
+            row = {"program": name, "offers": titles, "price": None, "valid_to": None,
+                   "verdict": "skip", "why": "", "best": None}
+            if post is None or not post.get("seatsaero_source"):
+                row["why"] = ("no linked award pricing yet, check any available transfer route"
+                              if post is None else "no award-space data for this program yet")
+                out.append(row)
+                continue
+            row["price"] = self.price_aud_per_1000(post)
+            row["valid_to"] = post.get("buy_price_valid_to")
+            best = []
+            for js in journeys.values():
+                mine = [j for j in js if any(leg.program == name for leg in j.legs)][:5]
+                if mine:  # check real points, taxes and flights of this program's few best (seats.aero, cached)
+                    mine = [j for j in self._apply_real_taxes(mine, len(mine))
+                            if j.workable]
+                if mine:
+                    best.append(min(mine, key=lambda j: j.total_pp))
+            if not best:
+                row["why"] = "no business seats for 2 in your dates via this program"
+                out.append(row)
+                continue
+            b = min(best, key=lambda j: j.total_pp)
+            row["best"] = {"direction": b.direction, "total": b.total_pp}
+            row["trips"] = []
+            row["journeys"] = sorted(best, key=lambda j: j.direction != "outbound")
+            for j in row["journeys"]:
+                progs_used = sorted({leg.program for leg in j.legs})
+                row["trips"].append(
+                    f"{j.direction.title()}: ≈ A${j.total_pp:,.0f} pp — "
+                    f"{j.describe()}"
+                    + (" — taxes partly estimated" if any(leg.taxes_aud_pp is None for leg in j.legs) else "")
+                    + (f" — needs points in {len(progs_used)} programs" if len(progs_used) > 1 else ""))
+            each = " · ".join(f"{j.direction} ≈A${j.total_pp:,.0f}" for j in sorted(best, key=lambda j: j.direction != "outbound"))
+            if b.total_pp <= rules["notify_max_aud_pp"]:
+                row["verdict"] = "look"
+                row["why"] = f"{each} pp"
+            elif b.total_pp <= rules["digest_max_aud_pp"]:
+                row["verdict"] = "close"
+                row["why"] = f"{each} pp"
+            else:
+                row["why"] = f"best ≈ A${b.total_pp:,.0f} pp"
+            out.append(row)
+        order = {"look": 0, "close": 1, "skip": 2}
+        out.sort(key=lambda r: (order[r["verdict"]], r["best"]["total"] if r["best"] else 1e9))
+        return out
+
+    def daily_digest(self, force: bool = False) -> str:
+        today = dt.date.today().isoformat()
+        st = _state("digest", {})
+        if not force and (st.get("last") == today or _now().hour < 18):
+            return "digest: not due"
+        offers = [(p, post) for p, post in self.v.list("offer")
+                  if str(post.get("first_seen", ""))[:10] == today and not expired(post.get("valid_to"))]
+        from .cash import recent
+
+        latest = _state("trip_watch", {})
+        watch = latest.get("lines", []) if recent(latest.get("at"), 24) else []
+        rows = self.assess_offers(offers) if offers else []
+        rules = self.rules()
+        icon = {"look": "✅", "close": "🟡", "skip": "⚪"}
+        look = [r for r in rows if r["verdict"] == "look"]
+        close = [r for r in rows if r["verdict"] == "close"]
+        skip = [r for r in rows if r["verdict"] == "skip"]
+
+        def until(r) -> str:
+            return f" until {_day(str(r['valid_to'])[:10])}" if r["valid_to"] and not expired(r["valid_to"]) else ""
+
+        def line(r) -> list[str]:
+            price = f" · A${r['price']:.2f}/1000" if r["price"] else ""
+            out = [f"{icon[r['verdict']]} **{r['program']}**{price}{until(r)}"]
+            details = []
+            for j in [j for j in r.get("journeys", []) if j.total_pp <= near]:
+                p = j.plan(rules)
+                ref = self.same_flight_ref(j)
+                disc = sameflight.pct_text(j.total_pp, ref, rules) if ref else "same flights unpriced"
+                hrs = f" · {itinerary.hours(p.minutes)}" if p and p.minutes else " · times not checked" if not p else ""
+                out.append(f"   {'Out' if j.direction == 'outbound' else 'Back'} **≈A${j.total_pp:,.0f}** pp · {disc}"
+                           f"\n   {itinerary.city(j.start)} → {itinerary.city(j.end)} {_day(j.depart_date)}{hrs}"
+                           + (f"\n   ⚠️ {itinerary.flags(p, rules)}" if p and p.warnings else ""))
+                summary, det = trip_lines(j, rules)
+                details += [summary[0], disc, *det, ""]
+            if details:
+                out.append(notify.more(details[:-1]))
+            return out
+
+        # Telegram/ntfy only carry trips close to the target; everything else is in the vault note
+        near = float(rules.get("telegram_max_aud_pp") or rules["notify_max_aud_pp"] + 500)
+        shown = [r for r in look + close if any(j.total_pp <= near for j in r.get("journeys", []))]
+        above = [r for r in look + close if r not in shown]
+        msg = watch[:5]+[x for r in shown for x in line(r)]
+        if above:
+            msg.append(f"🟡 Also checked, all trips above A${near:,.0f} pp: {', '.join(r['program'] for r in above)}")
+        if skip:
+            msg.append(f"⚪ Not useful for the trip: {', '.join(r['program'] for r in skip)}")
+        msg.append(f"🟢 target: return ≤ A${rules.get('green_return_max_aud_pp', 5000):,} pp or one way "
+                   f"≤ A${rules['notify_max_aud_pp']:,}. Details: Digest/{today}")
+        title = (f"fly daily: {len(look)} offer(s) worth a look" if look
+                 else f"fly daily: {len(offers)} new offers, none reach the target")
+        body = [f"# Daily digest {today}\n",
+                (f"{len(offers)} new offers seen today across {len(rows)} programs. Each program is judged on the "
+                f"**cheapest complete business trip for 2** it could pay for, from the latest award sweep, at its "
+                f"indicative points price and taxes, sometimes estimated. 🟢 target: return ≤ A${rules.get('green_return_max_aud_pp', 5000):,} pp "
+                f"(≈ A${rules['notify_max_aud_pp']:,} each way); a normal cash business return is "
+                f"A${(rules.get('cash_business_return_range_aud_pp') or [7000, 12000])[0]:,}–"
+                f"{(rules.get('cash_business_return_range_aud_pp') or [7000, 12000])[1]:,} pp.\n")]
+        if watch:
+            title = "fly daily · trip watch"
+            body+=["## Trip watch",*watch,"See [[Trip comparison]]"]
+        for label, group in (("✅ Worth a look", look), ("🟡 Close, not there yet", close), ("⚪ Not useful for this trip", skip)):
+            body.append(f"\n## {label}\n")
+            if not group:
+                body.append("none\n")
+            for r in group:
+                body.append(f"### [[{r['program']}]]\n- Verdict: {r['why']}")
+                if r["price"]:
+                    body.append(f"- Points price now: A${r['price']:.2f}/1000" + until(r))
+                for t in r.get("trips", []):
+                    body.append(f"- {t}")
+                for j in r.get("journeys", []):
+                    p = j.plan(rules)
+                    if p:
+                        body.append(f"\n**{j.direction.title()}** {itinerary.headline(p)}"
+                                    + (f"\n⚠️ {' · '.join(p.warnings)}" if p.warnings else "")
+                                    + f"\n\n{itinerary.table(p)}\n")
+                body.append("- Offers: " + ", ".join(f"[[{t}]]" for t in r["offers"]) + "\n")
+        p = self.v.root / "Digest" / f"{today}.md"
+        p.parent.mkdir(exist_ok=True)
+        p.write_text(f"---\ntype: digest\ndate: {today}\n---\n" + "\n".join(body))
+        if look or shown or watch:
+            self._push(title, "\n".join(msg), "normal" if look else "low")
+        else:  # nothing near the target: no message today, the note is still written
+            self.v.journal(f"🔕 daily digest not sent: no trip ≤ A${near:,.0f} pp among {len(offers)} new offers "
+                           f"(see [[Digest/{today}]])")
+        if not self.dry_run:
+            st["last"] = today
+            _set_state("digest", st)
+        return f"digest: {len(look)} look, {len(close)} close, {len(skip)} skip"
+
+    def weekly_summary(self, force: bool = False) -> str:
+        """Sunday summary push + vault note. Deterministic, no LLM."""
+        now = _now()
+        week = now.strftime("%G-W%V")
+        st = _state("weekly", {})
+        if not force and (now.weekday() != 6 or now.hour < 9 or st.get("last") == week):
+            return "weekly: not due"
+        rules = self.rules()
+        rows = _state("awards_latest", [])
+        cands, _ = self._candidates(rows)
+        info = self.funding_info()
+        lines = []
+        push = ["Best price per person, all-in (flights + getting to/from the airports):"]
+        best_dir: dict[str, Journey] = {}
+        scored = self.scored_journeys(cands)
+        for direction in ("outbound", "return"):
+            js = [j for j in scored if j.direction == direction]
+            if js:
+                j = js[0]
+                gap = j.total_pp - rules["notify_max_aud_pp"]
+                verdict = "check price and funding" if gap <= 0 else f"🟡 A${gap:,.0f} above"
+                lines.append(f"### {direction.title()}: ≈ A${j.total_pp:,.0f} pp ({verdict})\n{j.describe()}\n" +
+                             "\n".join(f"- {f.line()}" for f in funding_plan(j, info)))
+                best_dir[direction] = j
+                ref = self.same_flight_ref(j)
+                disc = (
+                    sameflight.discount_text(j.total_pp, ref, rules, short=True) if ref else "Same flights unpriced"
+                )
+                lines[-1] += f"\n- {disc}"
+                push.append(f"✈️ **Points {direction}: ≈A${j.total_pp:,.0f}** · {_short(j)} ({verdict})\n   {disc}")
+                summary, det = trip_lines(j, rules, title=False)
+                push += [f"   {x}" for x in summary]
+                push.append(notify.more(det))
+                plan = j.plan(rules)
+                if plan:
+                    lines[-1] += f"\n\n{itinerary.headline(plan)}\n" + (
+                        f"⚠️ {' · '.join(plan.warnings)}\n" if plan.warnings else "") + f"\n{itinerary.table(plan)}"
+            else:
+                lines.append(f"### {direction.title()}: no complete journey found yet")
+                push.append(f"✈️ Points {direction}: nothing complete yet")
+        lo, hi = int(rules.get("min_stay_days", 150)), int(rules.get("max_stay_days", 180))
+        rts = self.round_trips(scored)
+        if rts:
+            r0 = rts[0]
+            why = self.round_trip_gap(best_dir, r0, lo, hi, int(rules.get("bargain_stay_days", 190)),
+                                      float(rules.get("high_max_aud_pp", 2500)))
+            lines.insert(0, f"### Best round trip: ≈ A${r0.total_pp:,.0f} pp for both directions, {r0.stay_days} days "
+                            f"in Europe" + (" ⚠️ stretch (bargain return)" if r0.bargain_stretch else "")
+                            + f"\n- Out: {r0.out.describe()}\n- Back: {r0.back.describe()}" + (f"\n\n{why}" if why else ""))
+            dot = "Estimate"
+            ref = self.same_flight_ref(rt=r0)
+            disc = (
+                sameflight.discount_text(r0.total_pp, ref, rules, directions=2, short=True)
+                if ref
+                else "Same flights unpriced"
+            )
+            lines[0] += "\n- " + disc
+            why = f"{disc}\n   {why}" if why else disc
+            push.append(f"🔁 {dot} Points round trip that fits your {lo}–{hi}-day stay: ≈A${r0.total_pp:,.0f} "
+                        f"({r0.stay_days} days)" + (f"\n   {why}" if why else ""))
+        from .cash import recent
+
+        latest = _state("trip_watch", {})
+        watch = latest.get("lines", []) if recent(latest.get("at"), 24) else []
+        lines += ["## Current trip watch", *watch, "See [[Trip comparison]] for current complete prices."]
+        push=watch[:4]+["See Trip comparison for current results. Award estimates follow."]+push
+        soon = []
+        for t, (_, post) in self.programs().items():
+            vt = _parse_dt(post.get("buy_price_valid_to"))
+            if vt and 0 <= (vt.date() - now.date()).days <= 7:
+                soon.append(f"- [[{t}]] A${post.get('buy_price_aud_per_1000')}/1000 until {vt.date()}")
+        human = [f"- [[{p.stem}]]" for p, post in self.v.list("lead")
+                 if post.get("status") in ("open", "investigating") and post.get("priority") == "high"]
+        body = (f"# Weekly summary {week}\n\nTarget: ≤ A${rules['notify_max_aud_pp']:,} pp one-way, all-in.\n\n"
+                + "\n\n".join(lines) + "\n\n## Sales ending within 7 days\n" + ("\n".join(soon) or "none") +
+                "\n\n## High-priority leads (may need you)\n" + ("\n".join(human) or "none") + "\n")
+        p = self.v.root / "Weekly" / f"{week}.md"
+        p.parent.mkdir(exist_ok=True)
+        p.write_text(f"---\ntype: weekly\nweek: {week}\n---\n{body}")
+        msg = ("\n".join(push) + f"\n🟢 = return ≤A${rules.get('green_return_max_aud_pp', 5000):,} pp "
+               f"(≈A${rules['notify_max_aud_pp']:,} each way), alerted straight away. 🟡 = everything else."
+               f"\nPoints sales ending within 7 days: {len(soon)} · open leads needing you: {len(human)}"
+               f"\nDetails: Weekly/{week} in Obsidian.")
+        self._push(f"🗓️ fly weekly {week}", msg, "low")
+        if not self.dry_run:
+            st["last"] = week
+            _set_state("weekly", st)
+        return f"weekly summary sent ({week})"
+
+    CONSOLIDATE_SYSTEM = """You curate the open leads of a points-hunting agent. Goal: a short, useful list.
+Close leads that are duplicates, rules/cautions rather than actions, already answered, or stale.
+Merge near-duplicates into the best one. Keep at most 3 'high' priority leads; downgrade the rest.
+Return {"close":[{"title":"<exact>","reason":"..."}],
+        "merge":[{"into":"<exact title kept>","from":["<exact>",...],"note":"merged insight, 1-2 sentences"}],
+        "priority":[{"title":"<exact>","priority":"high|medium|low"}]}"""
+
+    def consolidate_leads(self) -> str:
+        leads = {p.stem: (p, post) for p, post in self.v.list("lead")
+                 if post.get("status") in ("open", "investigating")}
+        if len(leads) < 6:
+            return "leads: nothing to consolidate"
+        listing = "\n\n".join(f"## {t} [{post.get('priority')}, {post.get('status')}]\n{post.content[:400]}"
+                               for t, (_, post) in leads.items())
+        data = llm.chat_json(self.s, self.CONSOLIDATE_SYSTEM, f"GOALS: see Home.\n\nOPEN LEADS:\n{listing}",
+                             role="planner")
+        closed = merged = 0
+        stamp = _now().isoformat(timespec="seconds")
+        for c in data.get("close") or []:
+            if c.get("title") in leads:
+                p, post = leads[c["title"]]
+                post["status"] = "closed"
+                post.content += f"\n\n**Closed {stamp[:10]}:** {c.get('reason', '')}\n"
+                _save(p, post)
+                closed += 1
+        for m in data.get("merge") or []:
+            if m.get("into") not in leads:
+                continue
+            p_into, into = leads[m["into"]]
+            for src in m.get("from") or []:
+                if src in leads and src != m["into"]:
+                    p, post = leads[src]
+                    post["status"] = "merged"
+                    post.content += f"\n\n**Merged into [[{m['into']}]] {stamp[:10]}.**\n"
+                    _save(p, post)
+                    merged += 1
+            into.content += f"\n\n**Merged {stamp[:10]}:** {m.get('note', '')}\n"
+            _save(p_into, into)
+        for pr in data.get("priority") or []:
+            if pr.get("title") in leads and leads[pr["title"]][1].get("status") in ("open", "investigating"):
+                p, post = leads[pr["title"]]
+                post["priority"] = pr.get("priority", post.get("priority"))
+                _save(p, post)
+        archive = self.v.root / "Leads" / "Archive"
+        archive.mkdir(exist_ok=True)
+        for p, post in self.v.list("lead"):
+            if post.get("status") in ("closed", "merged", "dead", "acted"):
+                p.rename(archive / p.name)
+        return f"leads consolidated: {closed} closed, {merged} merged, {len(leads) - closed - merged} remain"
+
+    def backup_vault(self, keep: int = 30) -> None:
+        """Daily tar.gz snapshot of the vault (iCloud syncs, it does not back up)."""
+        import tarfile
+        bdir = STATE / "backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        target = bdir / f"vault-{dt.date.today()}.tar.gz"
+        if target.exists():
+            return
+        with tarfile.open(target, "w:gz") as tar:
+            tar.add(self.v.root, arcname="vault",
+                    filter=lambda ti: None if "/.obsidian/workspace" in ti.name or "/.trash" in ti.name else ti)
+        for old in sorted(bdir.glob("vault-*.tar.gz"))[:-keep]:
+            old.unlink()
+
+    def live_promos(self) -> list[promos.Promo]:
+        covered = {a.get("source") for a in _state("awards_latest", [])}
+        return promos.live({t: post for t, (_, post) in self.programs().items()}, covered)
+
+    def promo_best(self, live: list[promos.Promo]) -> dict[str, list]:
+        """Cheapest one-way trip pp per running sale, at the sale price. Saved for the dashboard."""
+        js = self.scored_journeys(per_route_limit=10) if live else []
+        best = {}
+        for p in live:
+            uses = [j for j in js if any(leg.program == p.program for leg in j.legs)]
+            if uses:
+                j = min(uses, key=lambda j: j.total_pp)
+                best[p.program] = [round(j.total_pp, 2), j.describe()]
+        _set_state("promo_best", {"at": _now().isoformat(timespec="seconds"), "best": best})
+        return best
+
+    def promo_alerts(self) -> str:
+        """Push each strong points sale once, even when no priced trip uses that program yet."""
+        rules, sent = self.rules(), _state("promo_alerts", {})
+        live = self.live_promos()
+        best = self.promo_best(live)
+        new = [p for p in live if p.strong(rules) and p.key() not in sent]
+        if not new:
+            return "promo alerts: nothing new"
+        title = (f"fly · {new[0].program} points sale" if len(new) == 1
+                 else f"fly · {len(new)} points sales worth a look")
+        target = float(rules["notify_max_aud_pp"])
+        cheap = any(best[p.program][0] <= target for p in new if p.program in best)
+        self._push(title, "\n\n".join(promos.alert_text(p, best.get(p.program), target) for p in new),
+                   "normal" if cheap else "low")
+        if not self.dry_run:
+            sent.update({p.key(): _now().isoformat(timespec="seconds") for p in new})
+            _set_state("promo_alerts", sent)
+        return f"promo alerts: {', '.join(p.program for p in new)}"
+
+    def best_case(self) -> str:
+        """Cheapest full-business return in the trip windows at today's prices, and at every program's
+        best-ever sale price (a floor: sales never all coincide). Saved for the dashboard."""
+        rules = self.rules()
+        goals = {("out" if g.get("outbound_window") else "back"): g for g in self.goals()}
+        ow = [str(x)[:10] for x in goals["out"]["outbound_window"]]
+        bw = [str(x)[:10] for x in goals["back"]["return_window"]]
+        lo, hi = int(rules.get("min_stay_days", 150)), int(rules.get("max_stay_days", 180))
+
+        def best_ever(post):
+            vals = [Agent.price_aud_per_1000(self, post),
+                    *(h["price_aud_per_1000"] for h in post.get("promo_history") or [] if h.get("price_aud_per_1000"))]
+            vals = [float(v) for v in vals if v]
+            return min(vals) if vals else None
+
+        def pair():
+            js = self.scored_journeys(per_route_limit=10)
+            pick = lambda dr, w: [(j.total_pp, str(j.depart_date)[:10], j.describe()) for j in js
+                                  if j.direction == dr and w[0] <= str(j.depart_date)[:10] <= w[1]]
+            return dashboard.best_return(pick("outbound", ow), pick("return", bw), lo, hi)
+
+        now = pair()
+        self.price_aud_per_1000 = best_ever  # instance override, removed below
+        try:
+            ever = pair()
+        finally:
+            del self.price_aud_per_1000
+        _set_state("best_case", {"at": _now().isoformat(timespec="seconds"), "now": now, "best_ever": ever})
+        return (f"best case: today A${now['total']:,.0f} pp" if now else "best case: no pair today") + (
+            f", best-ever sale prices A${ever['total']:,.0f} pp" if ever else "")
+
+    # ------------------------------------------------------------ run
+    def run(self) -> str:
+        lock = STATE / "run.lock"
+        STATE.mkdir(exist_ok=True)
+        if lock.exists() and _now().timestamp() - lock.stat().st_mtime < 3600:
+            return "another run in progress"
+        lock.write_text(str(os.getpid()))
+        try:
+            self.v.journal("🛫 run started")
+            # Mandatory: award sweep when overdue and possible.
+            sa = self.sources().get("Seats.aero award search")
+            if sa and "Seats.aero award search" in self.overdue_sources() and secrets.has("seatsaero", "api_key"):
+                self._safe(self.award_sweep, "award_sweep")
+            if secrets.has("serpapi", "api_key"):
+                from .cash import CashWatcher
+                self._safe(lambda: CashWatcher(self).run(), "cash_fares")
+            self._safe(self.compare, "compare")
+            self._safe(lambda: "telegram invites: " + (", ".join(people.handle_updates(self.v, _state, _set_state))
+                                                       or "none"), "telegram invites")
+            self._safe(lambda: watches.run(self), "watches")
+            try:
+                plan = self.plan()
+            except Exception as exc:  # noqa: BLE001 - the digest must still run
+                self.log.append(f"Planner unavailable ({type(exc).__name__})")
+                plan = {}
+            self.v.journal(f"🧠 plan: {plan.get('thinking', '')}")
+            for a in (plan.get("actions") or [])[:MAX_ACTIONS]:
+                if a.get("action") == "award_sweep" and "Seats.aero award search" not in self.overdue_sources():
+                    continue
+                self._safe(lambda a=a: self.act(a), json.dumps(a)[:120])
+            self._safe(self.promo_alerts, "promo alerts")
+            self._safe(self.best_case, "best case")
+            self._safe(self.daily_digest,"daily digest")
+            open_leads = [1 for _, post in self.v.list("lead") if post.get("status") in ("open", "investigating")]
+            if len(open_leads) > 20 or (_now().weekday() == 6 and _state("weekly", {}).get("last") != _now().strftime("%G-W%V")):
+                self._safe(lambda: self.consolidate_leads(), "consolidate_leads")
+            self._safe(lambda: self.weekly_summary(), "weekly_summary")
+            self._safe(lambda: self.backup_vault() or "vault backup ok", "backup")
+            _set_state("heartbeat", {"last_run": _now().isoformat(timespec="seconds")})
+            self._safe(lambda: f"dashboard → {dashboard.build(self)}", "dashboard")
+            self.v.journal("🛬 run finished")
+            return "\n".join(self.log)
+        finally:
+            lock.unlink(missing_ok=True)
+
+    def _safe(self, fn, label: str) -> None:
+        try:
+            res = fn()
+            self.log.append(res)
+            self.v.journal(f"✅ {res}")
+        except Exception as e:  # noqa: BLE001 — one broken source must not stop the run
+            self.log.append(f"ERROR {label}: {e}")
+            self.v.journal(f"⚠️ {label} failed: {e!r}")
+            (STATE / "last_error.txt").write_text(traceback.format_exc())

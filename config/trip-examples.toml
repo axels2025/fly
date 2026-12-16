@@ -1,0 +1,70 @@
+# Illustrations only. This file is never loaded by fly.
+# Copy applicable records into config/settings.local.toml after checking the real terms.
+# Strings containing dates must be quoted. Use aliases only. No secrets or member numbers.
+# Use the exact vault program title. One record per usable account, assigned only once.
+[[funding."Velocity"]]
+id = "traveller-one-velocity"
+name = "Traveller one"
+eligible = false
+balance = 0
+value_per_1000 = 14.04
+can_book_two = false
+pool = false
+cap_tx = 250000
+cap_year = 250000
+bought = 0
+hours = 72
+# Historical example of the highest price tier. Enter only confirmed, applicable options.
+[[funding."Velocity".tiers]]
+from = "2026-12-08"
+until = "2026-12-15"
+source = "https://www.australianfrequentflyer.com.au/buy-velocity-points/"
+min = 250000
+max = 250000
+step = 1000
+per_1000 = 23.40
+discount = 40
+fee = 0
+fx_pct = 0
+
+# Illustrative linked points source. Replace the ratio, block, fees and timing.
+[[funding."Example airline"]]
+id = "hotel-example"
+name = "Hotel transfer example"
+eligible = false
+balance = 0
+expires = "2027-01-01"
+value_per_1000 = 10
+ratio = 0.5
+block = 10000
+minimum = 20000
+transfer_fee = 0
+hours = 72
+pool = false
+can_book_two = false
+
+# A time-limited two-person seller quote, including taxes and any upgrade cost.
+# For a one-way omit back, jaw and max_stay_days. Use local airport times.
+[[quotes]]
+type = "upgrade"
+confirmed = false
+upgrade_confirmed_for_two = false
+business_all_long_legs = false
+pax = 2
+origin = "MEL"
+dest = "CDG"
+jaw = "AMS"
+dep = "2027-04-15T15:00"
+arr = "2027-04-16T10:00"
+back = "2027-09-20"
+max_stay_days = 180
+flights = "Replace with actual flight numbers"
+source = "https://example.org"
+observed = "2026-12-15T09:00:00"
+until = "2026-12-15"
+total_aud = 0
+# For confirmed discounted awards or through stopovers, total_aud is all cash charges for two.
+# Also supply the total required points per person including any stopover charge.
+# program = "Example airline"
+# points_pp = 105000
+# rate = 20.0

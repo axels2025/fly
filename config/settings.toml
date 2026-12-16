@@ -1,0 +1,55 @@
+# fly agent configuration (non-secret). Secrets → macOS Keychain via `fly secrets set`.
+
+[vault]
+path = "vault"  # relative to the repo, or absolute. Start from vault-template/ (see README)
+
+[llm]
+# "openai" or "ollama". Ollama is reached through its OpenAI-compatible /v1 endpoint.
+provider = "openai"
+
+[llm.openai]
+base_url = "https://api.openai.com/v1"
+# Strong model for planning/judgement, cheap model for extraction/summaries.
+planner_model = "gpt-5.5"
+worker_model = "gpt-5.4-mini"
+
+[llm.ollama]
+base_url = "http://localhost:11434/v1"
+planner_model = "gemma3:12b"
+worker_model = "gemma3:12b"
+embed_model = "nomic-embed-text"
+
+[notify]
+# "ntfy", "telegram" or "pushover"; or several at once: providers = ["ntfy", "telegram"]
+provider = "ntfy"
+providers = ["ntfy", "telegram"]
+# Telegram: `fly secrets set telegram bot_token` (from @BotFather), then `fly telegram setup`
+ntfy_server = "https://ntfy.sh"
+# ntfy topic is stored in Keychain (it acts like a password): `fly secrets set ntfy topic`
+
+[agent]
+# Read + notify only. The agent must never purchase points or book flights.
+autonomy = "read_notify"
+# Minimum minutes between logged-in visits to the same program (be gentle, avoid lockouts).
+min_login_interval_minutes = 720
+
+[outlook]
+# Microsoft Graph, read-only. client_id lives in Keychain: `fly secrets set outlook client_id`
+authority = "https://login.microsoftonline.com/consumers"
+scopes = ["Mail.Read"]
+
+[seatsaero]
+enabled = true  # Pro API in use since 2026-12-04 (award sweep). API key → `fly secrets set seatsaero api_key`
+
+[trip]
+# Narrow the active goals for the primary comparison. Wider awards stay in the notes.
+out_month = "2027-04"
+back_month = "2027-09"
+gateways = ["FRA", "AMS", "CDG"]
+alternates = ["MEL-MUC", "MEL-DUS", "SYD-CDG", "PER-AMS", "MEL-MAD", "MEL-VIE"]
+via = ["KUL", "BKK", "SIN"]
+watch_return_pp = 6000
+# Estimated hotel and baggage costs per traveller on separate long-haul tickets.
+buffer_night_pp = 120
+bags_pp = 50
+fresh_hours = 24

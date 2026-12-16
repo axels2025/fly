@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+
+# Secrets & local state — never commit
+.env
+*.local.toml
+state/
+browser-profiles/
+logs/
+
+# Obsidian per-device UI state
+vault/.obsidian/workspace*.json
+vault/.obsidian/cache
+vault/.trash/
+.DS_Store
+
+# Vault lives in iCloud (symlink); backed up to state/backups/
+vault
