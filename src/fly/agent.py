@@ -201,14 +201,43 @@ class Agent:
         base = post.get("base_price_aud_per_1000")
         return float(base) if base else None
 
-    def overdue_sources(self) -> list[str]:
-        out = []
+    def source_schedule(self):
+        """Keep unsupported sources visible without scheduling impossible checks."""
+        due, manual = [], {}
+        attempts = _state("source_attempts", {})
+        now = _now()
         for title, (_, post) in self.sources().items():
+            url = post.get("feed") or post.get("url")
+            if title != "Seats.aero award search":
+                if post.get("kind") == "award_availability":
+                    manual[title] = "no automated award search"
+                elif post.get("login_required"):
+                    manual[title] = "login required"
+                elif not url:
+                    manual[title] = "missing URL or feed"
+                if title in manual:
+                    continue
+            hours = post.get("cadence_hours") or 24
+            if hours == 24 and title.lower().endswith((" guide", " explainer", " fees policy", " terms")):
+                hours = 168
             last = _parse_dt(post.get("last_checked"))
-            due = last is None or _now() - last > dt.timedelta(hours=post.get("cadence_hours") or 24)
-            if due:
-                out.append(title)
-        return out
+            if not last or now - last >= dt.timedelta(hours=hours):
+                # A failed check goes to the back without changing its last success.
+                attempt = _parse_dt(attempts.get(title)) or dt.datetime.min
+                due.append((max(last or dt.datetime.min, attempt), title))
+        return [title for _, title in sorted(due)], manual
+
+    def overdue_sources(self) -> list[str]:
+        return self.source_schedule()[0]
+
+    def check_due_pages(self):
+        attempts = _state("source_attempts", {})
+        pages = [t for t in self.overdue_sources() if t != "Seats.aero award search"]
+        for title in pages[:6]:
+            attempts[title] = _now().isoformat(timespec="seconds")
+            _set_state("source_attempts", attempts)
+            self._safe(lambda t=title: self.check_source(t), title)
+        return f"Source rotation attempted {len(pages[:6])} pages"
 
     def context(self) -> str:
         today = dt.date.today()
@@ -254,8 +283,7 @@ has that space (base price and any promo, in the program's currency); (3) find p
 (how often buy-points promos recur and at what price) — purchases are often spread over several promos and
 both travellers' accounts, so cadence knowledge decides 'buy now' vs 'wait'; (5) discover new sources and avenues. Fill missing URLs and missing buy prices via research.
 Available actions (max 6 per run), as JSON objects:
- {"action":"award_sweep"}                                   -- refresh seats.aero award space (only if key present)
- {"action":"check_source","source":"<exact source title>"}  -- fetch a source (needs a url) and extract offers
+ Source checks and award sweeps run automatically. Do not schedule them.
  {"action":"research","question":"...","purpose":"..."}     -- web search; use to find buy-points prices, promo pages,
                                                                RSS feeds, sweet spots, taxes/surcharges
  {"action":"create_lead","title":"...","idea":"...","next_step":"...","priority":"high|medium|low"}
@@ -320,6 +348,8 @@ If nothing relevant, return {"offers":[]}."""
             _save(path, post)
             return f"{title}: PDF reference document, not a promo page (rechecked monthly)"
         text = web.feed_text(url) if post.get("feed") else web.page_text(url)
+        if not text.strip():
+            raise ValueError("Source returned no readable content")
         prog_list = ", ".join(self.programs())
         data = llm.chat_json(self.s, self.EXTRACT_SYSTEM,
                              f"PROGRAM LIST: {prog_list}\nSOURCE: {title} ({url})\n\nPAGE TEXT:\n{text}")
@@ -1246,6 +1276,7 @@ Return {"close":[{"title":"<exact>","reason":"..."}],
                 from .cash import CashWatcher
                 self._safe(lambda: CashWatcher(self).run(), "cash_fares")
             self._safe(self.compare, "compare")
+            self._safe(self.check_due_pages, "source rotation")
             self._safe(lambda: "telegram invites: " + (", ".join(people.handle_updates(self.v, _state, _set_state))
                                                        or "none"), "telegram invites")
             self._safe(lambda: watches.run(self), "watches")
@@ -1256,7 +1287,7 @@ Return {"close":[{"title":"<exact>","reason":"..."}],
                 plan = {}
             self.v.journal(f"🧠 plan: {plan.get('thinking', '')}")
             for a in (plan.get("actions") or [])[:MAX_ACTIONS]:
-                if a.get("action") == "award_sweep" and "Seats.aero award search" not in self.overdue_sources():
+                if a.get("action") in ("award_sweep", "check_source"):
                     continue
                 self._safe(lambda a=a: self.act(a), json.dumps(a)[:120])
             self._safe(self.promo_alerts, "promo alerts")

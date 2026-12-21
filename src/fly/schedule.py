@@ -121,7 +121,7 @@ def record(health, item, rows, now, error=None):
 
 def warnings(health, now):
     for ident, row in health.items():
-        if row["status"] != "priced" and row["failures"] >= 2:
+        if row["status"] not in ("priced", "empty") and row["failures"] >= 2:
             yield f"{ident} · {row['failures']} {row['status']} checks · last price {row.get('priced', 'never')}"
         elif (
             ident.startswith(("out:MEL-", "back:"))

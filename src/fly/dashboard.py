@@ -102,6 +102,7 @@ def collect(agent) -> dict:
     def inside(a):
         w = win["out" if a.get("origin") in AU else "back"]
         return bool(w) and str(w[0])[:10] <= a.get("date", "") <= str(w[1])[:10]
+    overdue, manual = agent.source_schedule()
     outside = sum(1 for a in pool if not inside(a))
     pool = [a for a in pool if inside(a)]
     pool.sort(key=lambda a: (a.get("points_pp") or 1e9, a.get("date", "")))
@@ -110,7 +111,8 @@ def collect(agent) -> dict:
         "last_run": hb.get("last_run"),
         "last_error": (dt.datetime.fromtimestamp(err.stat().st_mtime).isoformat(timespec="minutes"),
                        err.read_text().strip().splitlines()[-1][:200]) if err.exists() and err.read_text().strip() else None,
-        "overdue": agent.overdue_sources(),
+        "overdue": overdue,
+        "manual": manual,
         "cash_health": _json("cash_health", {}),
         "target_return": float(rules.get("green_return_max_aud_pp", 5000)),
         "target_oneway": float(rules.get("notify_max_aud_pp", 2500)),
@@ -247,6 +249,21 @@ padding:4px 8px;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.12);white-space:
 """
 
 
+def cash_status(rows):
+    priced = sum(v.get("status") == "priced" for v in rows.values())
+    empty = [k for k, v in rows.items() if v.get("status") == "empty"]
+    errors = [f"{k} ({v['status']})" for k, v in rows.items() if v.get("status") not in ("priced", "empty", None)]
+    summary = f"Cash searches · {priced} of {len(rows)} priced"
+    if empty:
+        summary += f" · {len(empty)} without a matching fare"
+    if errors:
+        summary += " · errors " + escape(", ".join(errors))
+    detail = ""
+    if empty:
+        detail = "<details><summary>Unpriced searches</summary>" + escape(", ".join(empty)) + "</details>"
+    return f'<li class="{"warning" if errors else "muted"}">{summary}{detail}</li>'
+
+
 def render(d: dict) -> str:
     tr, watch_pp = d["target_return"], d["cash_range"][0]
     # Health
@@ -258,11 +275,11 @@ def render(d: dict) -> str:
     if d["overdue"]:
         health.append(f'<li class="warning">⏳ {len(d["overdue"])} sources overdue: '
                       f'{escape(", ".join(d["overdue"][:8]))}{" …" if len(d["overdue"]) > 8 else ""}</li>')
-    bad = {k: v for k, v in d["cash_health"].items() if v.get("status") not in ("priced", None)}
-    health.append(f'<li class="{"warning" if bad else "good"}">{"⚠️" if bad else "✅"} Cash searches: '
-                  f'{len(d["cash_health"]) - len(bad)} of {len(d["cash_health"])} priced'
-                  + (f' · problems: {escape(", ".join(f"{k} ({v.get("status")})" for k, v in bad.items()))}' if bad else "")
-                  + "</li>")
+    if d.get("manual"):
+        details = "".join(f"<li>{escape(k)} · {escape(v)}</li>" for k, v in d["manual"].items())
+        health.append(f'<li><details><summary>{len(d["manual"])} sources need setup or manual review'
+                      f'</summary><ul>{details}</ul></details></li>')
+    health.append(cash_status(d["cash_health"]))
     if d["last_error"]:
         health.append(f'<li class="muted">Last error {escape(d["last_error"][0])}: <code>{escape(d["last_error"][1])}</code></li>')
 

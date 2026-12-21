@@ -512,9 +512,16 @@ def test_gateway_pair_is_scheduled_once(agent):
     assert not w.gateway_jobs(jobs[0])
 
 
-def test_scheduled_cycle_isolated_without_planner(agent, monkeypatch):
-    from fly import secrets
+def test_scheduled_cycle_isolated_without_planner(agent, monkeypatch, tmp_path):
+    from fly import dashboard, notify, secrets
 
+    build = dashboard.build
+    monkeypatch.setattr(dashboard, "STATE", tmp_path)
+    monkeypatch.setattr(dashboard, "build", lambda a: build(a, tmp_path / "index.html"))
+
+    # Exercise the dry-run guard even when the daily or weekly digest is due.
+    monkeypatch.setattr(agent, "_push", Agent._push.__get__(agent))
+    monkeypatch.setattr(notify, "send", Mock())
     agent.dry_run = True
     monkeypatch.setattr(secrets, "has", lambda scope, key: scope == "serpapi")
     monkeypatch.setattr(cash.CashWatcher, "budget_ok", lambda self: True)
@@ -528,7 +535,7 @@ def test_scheduled_cycle_isolated_without_planner(agent, monkeypatch):
     assert "Planner unavailable" in result
     assert "9,400" in (agent.v.root / "Trip comparison.md").read_text()
     assert cash._state("heartbeat", {}).get("last_run")
-    assert not agent._push.called
+    notify.send.assert_not_called()
     assert not cash._state("trip_alerts", {})
     assert not (agent.v.root / "run.lock").exists()
 
@@ -615,3 +622,61 @@ def test_undated_promo_and_confirmed_through_award(agent):
     rows = list(market.manual_tickets([q], 24, TODAY))
     result = trips([*rows, replace(BACK, program="", points=0, cash=2700)], {"Air": [ACCOUNT]})[0]
     assert result.valid and result.total == 9700
+
+
+def test_source_rotation_keeps_failed_pages_due_without_starving_others(agent, monkeypatch):
+    sources = {str(i): (None, {"url": "https://example.org"}) for i in range(7)}
+    sources.update({
+        "login": (None, {"login_required": True}),
+        "missing": (None, {}),
+        "manual": (None, {"kind": "award_availability"}),
+        "Seats.aero award search": (None, {"kind": "award_availability", "login_required": True}),
+        "fees guide": (None, {"url": "https://example.org", "last_checked": dt.date.today() - dt.timedelta(days=2)}),
+    })
+    monkeypatch.setattr(agent, "sources", lambda: sources)
+    check = Mock(side_effect=TimeoutError())
+    monkeypatch.setattr(agent, "check_source", check)
+    agent.check_due_pages()
+    due, manual = agent.source_schedule()
+    assert set(manual) == {"missing", "manual", "login"}
+    assert check.call_count == 6
+    assert due[:2] == ["6", "Seats.aero award search"]
+    assert "0" in due and "fees guide" not in due
+
+
+def test_cached_empty_and_sale_alternate(agent, monkeypatch):
+    agent.dry_run = True
+    w = cash.CashWatcher(agent)
+    monkeypatch.setattr(w, "budget_ok", lambda: True)
+    monkeypatch.setattr(schedule, "due", lambda *args: [])
+    monkeypatch.setattr(serpapi.secrets, "get", lambda *args: "dummy")
+    live = Mock(return_value={"error": "Google hasn't returned any results"})
+    monkeypatch.setattr(serpapi, "_get", live)
+    for _ in range(2):
+        cash._set_state("cash_queue", [{**RT, "claim": {"max_stay_days": 163}}])
+        w.run()
+    assert [x.args[1]["round_trip_days"] for x in live.call_args_list] == ["163", "162"]
+    health = cash._state("cash_health", {})
+    assert len(health) == 2 and all(v["failures"] == 1 for v in health.values())
+    assert not cash._state("cash_queue", [])
+
+
+def test_empty_is_not_a_provider_error():
+    from fly.dashboard import cash_status
+
+    rows = {"<route>": {"status": "empty", "failures": 2}}
+    assert not list(schedule.warnings(rows, dt.datetime.now()))
+    html = cash_status(rows)
+    assert "without a matching fare" in html and "&lt;route&gt;" in html and "warning" not in html
+    assert "warning" in cash_status({"other": {"status": "TimeoutError"}})
+
+
+def test_http2_fallback(monkeypatch):
+    from playwright.sync_api import Error
+
+    from fly import web
+
+    read = Mock(side_effect=[Error("net::ERR_HTTP2_PROTOCOL_ERROR"), "offers"])
+    monkeypatch.setattr(web, "_read_page", read)
+    assert web.page_text("https://example.org") == "offers"
+    assert read.call_args.args[-1] == ["--disable-http2"]

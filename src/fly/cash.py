@@ -398,6 +398,8 @@ class CashWatcher:
         first = str(dt.date.today() + dt.timedelta(days=c.get("advance_days", 0)))
         valid = []
         for days, (lo, hi) in schedule.gaps(self.prefs()):
+            if days == item.get("skip_days"):
+                continue
             delta = dt.timedelta(days=days)
             lo = max(lo, first, c.get("travel_from") or lo)
             hi = min(hi, c.get("travel_to") or hi)
@@ -645,6 +647,15 @@ class CashWatcher:
             delta = serpapi.usage()["used"] - u["used"]
             usage[pool] = usage.get(pool, 0) + delta
             _set_state("cash_allocation", usage)
+            sale = item["kind"] == "rt" and item.get("claim") and not item.get("verify")
+            if sale and not rows and not failure and "skip_days" not in item:
+                alternate = {**item, "skip_days": item["days"]}
+                if self.prepare(alternate):
+                    next_items.append(alternate)
+            # Cache hits and skipped queries are not new evidence of missing fares.
+            if not delta and not failure and not rows:
+                _set_state("cash_queue", next_items + queue)
+                continue
             if not item.get("verify") or item["kind"] == "jaw":
                 schedule.record(health, item, rows, now, failure)
                 if item["kind"] == "back" and not rows and health[schedule.key(item)]["failures"] == 2:
