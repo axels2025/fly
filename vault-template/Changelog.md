@@ -3,6 +3,34 @@ type: docs
 ---
 # Changelog
 
+## 2026-12-23 · Flights within Australia no longer counted
+
+- Prices and the A$5,000 / A$2,500 targets no longer include a flight between Melbourne and another departure airport. You look for those yourself. A trip from elsewhere says "plus your own flights Melbourne–Perth", for example.
+- Getting from a far European airport (e.g. Madrid, Istanbul) to Germany, the Netherlands or Paris is still included. Its numbers are in `europe_airports` in [[Decision Rules]].
+
+## 2026-12-23 · One ticket per direction, new stop rules, date scans, only fares with a seller
+
+**Your trip rules**
+- **No more separate Australia–Asia and Asia–Europe trips**, in cash, points or a mix. fly no longer searches, combines or alerts on them.
+- **Stops:** up to 6 hours, or 24–48 hours in Bangkok, Singapore, Hanoi or the Middle East. Everything else is invalid. [[Cash Fares Latest]] counts what was left out and why. Edit `stops` in [[Decision Rules]].
+
+**What works differently**
+1. **Date scans (Ignav).** fly checks every departure date in the trip windows, for all stays of 150–180 days, to 24 European airports from five Australian cities. It then opens the cheapest dates to see the real flights. It uses at most 28 requests a day and stops at 950 in total, below the free limit of 1,000.
+2. **A seller is required.** Some cheap listed prices turned out to have no seller. A fare now counts only when a named airline or agency sells that exact trip as one booking.
+3. **Best real fares are kept** in [[Trip comparison]], the dashboard, and the daily and weekly messages, and rechecked every few days. The daily message mentions the best one when it is A$6,500 pp or less and has dropped by at least 3%.
+4. **Points trips can alert**, marked "check first", because balances and account prices aren't confirmed.
+5. **Points prices:** offers an Australian member can't use are ignored, and so are hotel-points sales filed under airlines. Unknown taxes use the program's typical tax instead of A$600.
+6. **Award search runs month by month**, so October and November flights home are no longer cut off.
+7. **Research isn't repeated:** at most 8 lookups a day and 3 a week per program, and none already asked in the last 14 days.
+8. **Adverts are read more strictly** (city, currency, expiry, maximum stay). They only choose which route to scan next.
+9. **Points sales** alert when they bring a specific trip near the target, and show the price per 1,000 points that trip needs.
+
+## 2026-12-23 · Advertised prices removed, no repeated daily message
+
+- **Advertised prices are gone** from the daily and weekly messages, [[Trip comparison]], [[Cash Fares Latest]] and the dashboard. They come without dates and usually can't be booked. An advert now only makes fly search that route on Google Flights with real dates. Only a price found there is shown.
+- **The daily message only contains what's new.** Trip-watch lines already sent in the last digest aren't sent again. With nothing new and no trip near the target, no message is sent. The Digest note is still written.
+- Search-coverage warnings stay in the notes and no longer trigger a message.
+
 ## 2026-12-18 · Dashboard health and search coverage
 
 - Each run checks up to six due pages independently of the planner. Failed pages rotate to the back. The dashboard lists sources needing setup or a manual check separately.

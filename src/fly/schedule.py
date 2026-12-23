@@ -50,11 +50,6 @@ def rotation(prefs, cfg, day):
         yield "one", {"kind": "back", "route": f"{port}-MEL"}
         yield "one", {"kind": "out", "route": f"MEL-{port}"}
     days, win = spans[day % len(spans)]
-    # Probe one gateway at a time and price the two nested tickets with a buffer.
-    hub = cfg["via"][(day // 7) % len(cfg["via"])]
-    for route, gap in [(f"{hub}-FRA", 160), (f"MEL-{hub}", 166)]:
-        if gap in dict(spans):
-            yield "other", {"kind": "rt", "route": route, "days": gap, "window": dict(spans)[gap]}
     for i, port in enumerate(ports):
         yield (
             "other",
@@ -68,14 +63,6 @@ def rotation(prefs, cfg, day):
         )
     for kind in ("eco", "pe"):
         yield "other", {"kind": kind, "route": "MEL-FRA"}
-    for hub in cfg["via"]:
-        for route, kind in [
-            (f"{hub}-FRA", "out"),
-            (f"MEL-{hub}", "out"),
-            (f"FRA-{hub}", "back"),
-            (f"{hub}-MEL", "back"),
-        ]:
-            yield "other", {"kind": kind, "route": route}
     for route in cfg["alternates"]:
         yield "other", {"kind": "rt", "route": route, "days": days, "window": win}
 

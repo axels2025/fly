@@ -63,18 +63,18 @@ europe_airports:
   MAD: 380
   LIS: 420
   ATH: 450
-au_airports:
+au_airports:  # allowed departure airports; flights from Melbourne to them are not priced
   MEL: 0
   AVV: 0
-  SYD: 100
-  CBR: 120
-  ADL: 100
-  BNE: 120
-  OOL: 130
-  PER: 220
-  AKL: 280
-  WLG: 320
-  CHC: 320
+  SYD: 0
+  CBR: 0
+  ADL: 0
+  BNE: 0
+  OOL: 0
+  PER: 0
+  AKL: 0
+  WLG: 0
+  CHC: 0
 min_stay_days: 150
 max_stay_days: 180
 bargain_stay_days: 190
@@ -92,7 +92,6 @@ cash_sweep_days:
   out: 1
   back: 1
   rt: 1
-  asia: 7
   pe: 30
   eco: 30
   deals: 30
@@ -105,9 +104,6 @@ cash_watch:
   - BNE-FRA
   - PER-FRA
   - ADL-FRA
-  - KUL-FRA
-  - SIN-FRA
-  - BKK-FRA
   back:
   - FRA-MEL
   - AMS-MEL
@@ -120,23 +116,11 @@ cash_watch:
   - MEL-FRA
   deals:
   - MEL,SYD
-separate_ticket_premium_aud_pp:
-  urgent: 400
-  high: 600
-  notify: 800
-  digest: 1500
-asia_start_airports:
-  KUL: 350
-  SIN: 350
-  BKK: 350
-  DPS: 250
-  HKG: 450
-  TPE: 450
-  CMB: 450
-  HND: 500
-  NRT: 500
-  ICN: 500
-  DEL: 500
+stops:  # strict: a trip that breaks these is left out (counted in [[Cash Fares Latest]])
+  max_wait_hours: 6           # a connection up to this long is fine anywhere
+  min_stopover_hours: 24      # anything longer must be a real city stop of at least this long…
+  max_stopover_hours: 48      # …and at most this long
+  stopover_airports: [BKK, DMK, SIN, HAN, DOH, DXB, DWC, SHJ, AUH, MCT, BAH, KWI, RUH, JED, DMM, AMM]
 ---
 
 # Decision Rules
@@ -144,7 +128,7 @@ asia_start_airports:
 These are the starting rules. The agent proposes changes here (logged in Journal), and the human approves them.
 
 1. **Availability first.** A points offer only matters if it moves us toward a bookable redemption for **2 pax business** within one of the [[Trip 2027-04 Australia → Europe|outbound]] or [[Trip 2027-09 Europe → Australia|return]] windows.
-2. **True cost** = points purchase cost (incl. fees and FX) + taxes and carrier surcharges + positioning flights. Use the AUD/USD rate on the day. Programs with high surcharges can wipe out the saving, so always include them.
+2. **True cost** = points purchase cost (incl. fees and FX) + taxes and carrier surcharges + getting on from the European airport. Use the AUD/USD rate on the day. Programs with high surcharges can wipe out the saving, so always include them.
 3. **Green or yellow** (changed 2026-12-06: a cash business return is easy to find at ~$6,000 pp, so we aim lower). True cost **per person, all-in**, AUD:
    | | rule | action |
    |---|---|---|
@@ -152,7 +136,7 @@ These are the starting rules. The agent proposes changes here (logged in Journal
    | 🟡 **yellow** | anything else up to $4,000 per direction (`digest_max_aud_pp`) | digest and weekly summary only, no ping |
    | — | above $4,000 per direction | ignored: just fly economy |
    Why $5,000: a normal business return costs **$7,000–12,000 pp** (airline and season), so `cash_business_benchmark_aud_pp` = $4,750 per direction (half the ~$9,500 midpoint) is what savings are measured against. ~$6,000 is already a good return price; we can fly economy, so business is only worth a modest premium. Travel agents don't tell us about the super-special deals: that is fly's job.
-   Half-economy fares (economy to Asia, business from there) are green only when exceptional (≤ economy + $400). Always show the discount vs. the **cash price of the same flights** (same airlines, route and dates on Google Flights; for cash fares, Google's usual price range for the route), and the extra cost vs. economy. Only if the same flights can't be priced, fall back to the typical fare and say it's a rough guide.
+   Always show the discount vs. the **cash price of the same flights** (same airlines, route and dates on Google Flights; for cash fares, Google's usual price range for the route), and the extra cost vs. economy. Only if the same flights can't be priced, fall back to the typical fare and say it's a rough guide.
 4. **No credit cards** in any recommendation. Hotel-points sales and paid transfers are OK.
 5. **Staged accumulation, not speculation.** Every purchase is tied to a **target journey**: a complete trip seen with seats for 2, or a route and program whose space reliably appears for 2. Purchase caps often mean the points must be bought **over several promos and across both accounts** (the first traveller + the second traveller; pool or transfer for booking where the program allows it). For each target, the agent reports:
    - points needed (both pax), minus household balance;
@@ -164,19 +148,18 @@ These are the starting rules. The agent proposes changes here (logged in Journal
 6. **New accounts.** Recommend opening an account only when it is needed for a concrete deal. Raise a Lead with the reason.
 7. **Don't spam.** One push per offer. Everything else goes in the daily digest.
 8. **Be gentle with logins.** Visit each logged-in program at most every `min_login_interval_minutes`. On a captcha or MFA, stop and ask.
-9. **Flexible airports, positioning costed in.** Home is **Melbourne** (example). Business-class trips may start or end at any airport in `au_airports` (SYD, BNE, ADL, PER, CBR, AKL, WLG, …). The number is the A$ **per person** for a cheap economy flight between Melbourne and that airport.
+9. **Flexible airports.** Home is **Melbourne** (example). Business-class trips may start or end at any airport in `au_airports` (SYD, BNE, ADL, PER, CBR, AKL, WLG, …). The flight between home and another Australian/NZ airport is **not included** in any price or target (2026-12-23): the travellers find that themselves when the price is good.
    In Europe, landing anywhere in **Germany, the Netherlands or Paris costs 0**: we pick up a hire car there, and the hire cost is not counted. Any other European airport needs a cheap flight to or from AMS/DUS/CGN/FRA or nearby. Its number in `europe_airports` is that flight, per person, **including checked bags for a 6-month stay and the lost day** (e.g. IST ≈ A$450: Istanbul is 3.5 h from Cologne). Far airports only win when they are clearly cheaper overall.
-   Both ends are added to the trip's true cost, so an unusual airport only wins if it is cheaper overall. Airports not listed are ignored. Edit either list freely.
+   The European end is added to the trip's true cost. Airports not listed are ignored. Edit either list freely.
 10. **Stay length.** Visa limits (example): aim for **≤ 180 days in Europe** (`max_stay_days`). A return that is an absolute bargain (≤ `high_max_aud_pp`, A$2,500 pp) may stretch it to `bargain_stay_days` (190); it is flagged ⚠️. Round trips with fewer than `min_stay_days` (150) are not paired. Strictly the rule counts Schengen days, so time in the UK or Istanbul does not count, but we keep it simple.
-11. **Cash fares count too** (see [[Cash Fares Research]] and [[Cash Fares Latest]]). A cash business fare is judged on the same scale: A$ per person per direction, including positioning. A return ticket whose dates cover both trips (stay 150–190 days) is halved. Every other return is counted as one direction and flagged "throw-away".
+11. **Cash fares count too** (see [[Cash Fares Research]] and [[Cash Fares Latest]]). A cash business fare is judged on the same scale: A$ per person per direction, without flights within Australia. A return ticket whose dates cover both trips (stay 150–190 days) is halved. Every other return is counted as one direction and flagged "throw-away".
    - **Alerts use only verified prices**: a fresh Google Flights result for 2 adults in business, in AUD.
    - Sale posts from feeds are only *triggers* and are never alerted on directly.
    - A long segment in economy ("mixed cabin") is never pushed as a business bargain.
    - Off-preference fares (dates, airports, stay) are flagged ⚠️ and pushed only if they are in the urgent band.
-   - **Starting in Asia** (`asia_start_airports`): a business fare from KUL/SIN/BKK/… is priced with a cheap economy flight from Melbourne (number = A$ pp). It is shown as **separate tickets**: allow a buffer night, and there is no protection if the first flight is late.
-   - **Like for like.** Cash fares are compared with points only when they are **business all the way from Australia/NZ**. Half-economy options (economy to Asia, business from there) are listed separately and only **alerted when exceptional** (urgent band: ≤ economy + $400 pp). A long or overnight economy flight defeats the point of arriving rested.
-   - **Search budget:** full-business routes from Australia are checked **daily** (on the 1,000-search plan); half-economy Asia starts (KUL/SIN/BKK…) **weekly**.
-   - **Separate tickets are judged against economy.** When part of the trip is a separate economy flight (e.g. MEL→BKK, then business BKK→FRA), the all-in price must come close to a normal economy one-way MEL→Europe, not just under the business targets. Allowed premium over economy (`separate_ticket_premium_aud_pp`): urgent +$400, high +$600, notify +$800, digest +$1,500 pp. "Normal economy" is measured monthly (`eco` sweep, median one-way MEL→FRA for 2); if not measured yet, `cash_economy_benchmark_aud_pp` is used.
+   - **One ticket per direction** (2026-12-23). Each direction is a single booking between Australia/NZ and Europe, or one return booking. Separate Australia–Asia and Asia–Europe tickets or awards are never searched, combined or alerted.
+   - **Stops** (`stops`): up to **6 hours** anywhere, or **24–48 hours in Bangkok, Singapore, Hanoi or the Middle East**. A wait between 6 and 24 hours, a longer stop or a long stop elsewhere makes the trip invalid.
+   - **A seller is required.** A date-scan price counts only when a named airline or agency sells that exact trip as one booking. The seller's price is used, not the listed one.
    - Every cash alert shows the **saving vs. cash business** and the **extra cost vs. economy**.
    - **Premium economy** (`pe`) is swept monthly as a reference line in [[Cash Fares Latest]], never alerted.
    - **Google Deals** (`deals`): once a month, Google's own "cheaper than usual" list from MEL/SYD.

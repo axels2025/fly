@@ -10,17 +10,9 @@ pax: 2
 return: '[[Trip 2027-09 Europe → Australia]]'
 status: active
 stopovers_ok:
-- SIN
 - BKK
+- SIN
 - HAN
-- KUL
-- HKG
-- PEK
-- PKX
-- HND
-- NRT
-- ICN
-- TPE
 - DOH
 - DXB
 - AUH
@@ -35,7 +27,7 @@ type: goal
 
 **Outbound** between **5 April and early May 2027**. Home is **Melbourne** (example). Business may start in SYD, BNE, ADL, PER, CBR, AKL or WLG plus a cheap economy flight from MEL. We land **anywhere in Germany, the Netherlands or Paris** and hire a car. Elsewhere in Europe works with a cheap onward flight. All of this is costed in [[Decision Rules]].
 
-- A stopover of a few days is welcome in **Singapore, Bangkok, Hanoi, Kuala Lumpur, Hong Kong, Beijing, Tokyo, Seoul, Taipei, Doha, Dubai or Abu Dhabi**. Separate award bookings per leg are fine, e.g. BNE→SIN then SIN→AMS a few days later.
+- **Stops:** up to 6 hours, or 24–48 hours in Bangkok, Singapore, Hanoi or the Middle East. Nothing in between, so no 10-hour waits. One booking per direction, never a separate Australia–Asia ticket (see `stops` in [[Decision Rules]]).
 - **Return:** ~180 days later (Sep–Nov 2027), see [[Trip 2027-09 Europe → Australia]].
 
 ## Constraints

@@ -1,4 +1,5 @@
 import datetime as dt
+from types import SimpleNamespace
 
 from fly.cashfare import (
     Fare,
@@ -83,32 +84,6 @@ def test_prefilter_and_validate_treat_feed_text_as_untrusted():
     assert validate({"cabin": "first", "price_aud": "abc"}) is None
 
 
-def test_asia_start_is_costed_and_flagged_as_separate_tickets():
-    prefs = {**PREFS, "positioning": {**PREFS["positioning"], "KUL": 300}, "separate_ticket": {"KUL": 300}}
-    a = assess(Fare("oneway", "KUL", "FRA", "2027-04-20", None, 4000, 2, segments=BIZ, verified=True), RULES, prefs)
-    assert a.per_direction == 2000 + 300 and any("separate tickets" in x for x in a.flags)
-    assert a.blocking == ["half economy, half business: only exceptional prices are alerted"]
-
-
-def test_separate_ticket_fare_is_judged_against_economy():
-    # the real BKK alert: Gulf Air BKK→FRA A$3,497 for 2 + A$350 MEL→BKK = ≈A$2,098 pp
-    prefs = {**PREFS, "positioning": {**PREFS["positioning"], "BKK": 350}, "separate_ticket": {"BKK": 350},
-             "economy_ref": 1250}
-    a = assess(Fare("oneway", "BKK", "FRA", "2027-04-13", None, 3497, 2, segments=BIZ, verified=True), RULES, prefs)
-    assert a.separate and a.band == "digest"  # economy + A$848 is more than the A$800 notify premium
-    # the same price on a single business ticket from Australia would be an alert
-    b = assess(Fare("oneway", "MEL", "FRA", "2027-04-13", None, 4197, 2, segments=BIZ, verified=True), RULES, PREFS)
-    assert b.band == "high" and not b.separate
-    # Oman Air KUL→FRA ≈ A$1,990 pp still notifies
-    c = assess(Fare("oneway", "KUL", "FRA", "2027-04-12", None, 3319, 2, segments=BIZ, verified=True), RULES,
-               {**prefs, "positioning": {**prefs["positioning"], "KUL": 350}, "separate_ticket": {"KUL": 350}})
-    assert c.band == "normal" and any("half economy" in b for b in c.blocking)  # not exceptional: no alert
-    # truly exceptional (≤ economy + A$400) still alerts
-    d = assess(Fare("oneway", "KUL", "FRA", "2027-04-12", None, 1400, 2, segments=BIZ, verified=True), RULES,
-               {**prefs, "positioning": {**prefs["positioning"], "KUL": 350}, "separate_ticket": {"KUL": 350}})
-    assert d.band == "urgent" and not d.blocking
-
-
 def test_saving_line_shows_percent_and_economy_gap():
     from fly.cashfare import saving_line
     a = assess(Fare("oneway", "MEL", "FRA", "2027-04-13", None, 4000, 2, segments=BIZ, verified=True), RULES,
@@ -125,16 +100,14 @@ def _watcher(monkeypatch, state, rules=None):
     w.r = {"asia_start_airports": {"KUL": 350}, "cash_watch": {
         "out": ["SYD-FRA", "MEL-FRA", "KUL-FRA"], "pe": ["MEL-FRA"]}, **(rules or {})}
     w.log = []
+    w.a = SimpleNamespace(au_airports=lambda: {"MEL": 0, "SYD": 100}, europe_airports=lambda: {"FRA": 0})
     return w
 
 
-def test_sweeps_daily_core_first_asia_weekly(monkeypatch):
-    now = dt.datetime.now()
-    state = {"cash_sweep_last": {"out:KUL-FRA": (now - dt.timedelta(days=2)).isoformat()}}
-    w = _watcher(monkeypatch, state)
-    assert [x["route"] for x in w.sweep_due() if x["kind"] == "out"] == ["MEL-FRA", "SYD-FRA"]  # KUL weekly
-    state["cash_sweep_last"]["out:KUL-FRA"] = (now - dt.timedelta(days=8)).isoformat()
-    assert w.sweep_due()[-1]["route"] in ("KUL-FRA", "MEL-FRA")  # monthly/weekly ones come last
+def test_sweeps_core_first_and_never_asia(monkeypatch):
+    w = _watcher(monkeypatch, {})
+    assert [x["route"] for x in w.sweep_due() if x["kind"] == "out"] == ["MEL-FRA", "SYD-FRA"]
+    assert all("KUL" not in x["route"] for x in w.watches())
 
 
 def test_burst_requeues_siblings_once_a_day(monkeypatch):
@@ -142,7 +115,7 @@ def test_burst_requeues_siblings_once_a_day(monkeypatch):
     w = _watcher(monkeypatch, state)
     w.burst({"kind": "out", "route": "MEL-FRA"}, 3500, 4000)  # 12.5% drop
     q = state["cash_queue"]
-    assert [x["route"] for x in q] == ["SYD-FRA"] and q[0]["fresh"]  # Asia start not burst-checked
+    assert [x["route"] for x in q] == ["SYD-FRA"] and q[0]["fresh"]
     w.burst({"kind": "out", "route": "SYD-FRA"}, 3000, 4000)
     assert len(state["cash_queue"]) == 1  # once a day
     state2 = {"cash_queue": []}

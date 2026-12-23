@@ -8,7 +8,7 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass, field
 
-from .evaluate import BANDS, band
+from .evaluate import band
 
 BUSINESS = {"business class", "business", "first class", "first"}
 
@@ -73,22 +73,6 @@ class Assessment:
     saving_pct: float = 0.0       # vs cash business benchmark (per person per direction)
     over_economy: float = 0.0     # A$ pp more than a normal economy one-way
     economy_ref: float = 0.0
-    separate: bool = False        # part of the trip is a separate economy ticket
-
-
-SEPARATE_PREMIUM = {"urgent": 400, "high": 600, "notify": 800, "digest": 1500}
-
-
-def separate_ticket_rules(rules: dict, economy_ref: float) -> dict:
-    """Bands for fares that need a separate economy ticket (e.g. MEL→BKK): judged against a normal economy
-    one-way plus a small premium, not against the full-business targets."""
-    prem = {**SEPARATE_PREMIUM, **(rules.get("separate_ticket_premium_aud_pp") or {})}
-    out = dict(rules)
-    for name, key in BANDS:
-        k = "notify" if name == "normal" else name
-        if k in prem:
-            out[key] = economy_ref + float(prem[k])
-    return out
 
 
 def assess(f: Fare, rules: dict, prefs: dict) -> Assessment:
@@ -129,16 +113,7 @@ def assess(f: Fare, rules: dict, prefs: dict) -> Assessment:
             flags.append("⚠️ return used one-way (throw-away: airlines may object)" if stay is not None
                          else "return dates unknown")
 
-    sep = prefs.get("separate_ticket") or {}
     eco = float(prefs.get("economy_ref") or rules.get("cash_economy_benchmark_aud_pp") or 1250)
-    sep_hit = {f.origin, f.dest, f.back_origin} & set(sep)
-    for ap in sorted(x for x in sep_hit if x):
-        flags.append(f"ℹ️ separate tickets: economy MEL↔{ap} (~A${sep[ap]:,.0f} pp, included) + this fare; "
-                     "allow a buffer night, no protection if the first flight is late")
-    if sep_hit:
-        r2 = separate_ticket_rules(rules, eco)
-        flags.append(f"ℹ️ long economy flight to/from Asia first: judged against economy (≈A${eco:,.0f} pp), "
-                     f"alerted only if exceptional (≤A${r2['urgent_max_aud_pp']:,.0f} pp)")
     out_off = in_window(f.out_date, prefs.get("back_window" if f.direction == "back" else "out_window"))
     if out_off:
         flags.append(f"⚠️ departs {out_off} days outside preferred dates")
@@ -153,16 +128,14 @@ def assess(f: Fare, rules: dict, prefs: dict) -> Assessment:
     if f.pax != 2:
         blocking.append("priced for 1 traveller")
 
-    b = band(per_dir, separate_ticket_rules(rules, eco) if sep_hit else rules)
+    b = band(per_dir, rules)
     # soft preferences never drop a fare; out-of-preference fares only push when they are urgent-cheap
-    if sep_hit and b != "urgent":
-        blocking.append("half economy, half business: only exceptional prices are alerted")
     if any(x.startswith("⚠️") for x in flags) and b not in ("urgent",):
         blocking.append("outside preferences and not cheap enough to override")
     bench = float(rules.get("cash_business_benchmark_aud_pp") or 4750)
     return Assessment(round(per_dir, 2), directions, b, flags, blocking, stay,
                       saving_pct=round(100 * (1 - per_dir / bench), 1), over_economy=round(per_dir - eco, 2),
-                      economy_ref=eco, separate=bool(sep_hit))
+                      economy_ref=eco)
 
 
 def saving_line(a: Assessment, rules: dict) -> str:

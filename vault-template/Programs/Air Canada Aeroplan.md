@@ -42,21 +42,11 @@ promo_history:
   seen: '2025-08-20'
   source: https://princeoftravel.com/deals/buy-aeroplan-points/
   valid_to: '2025-09-24'
-- bonus_pct: 15
-  price_aud_per_1000: 40.23
-  seen: '2026-10-01'
-  source: https://milled.com/air-canada/reminder-15-more-points-on-marriott-bonvoy-conversion-D1IQBOc_mh07Qwit
-  valid_to: '2026-10-31'
 - bonus_pct: null
   price_aud_per_1000: 27.82
   seen: '2026-10-30'
   source: https://milesopedia.com/en/offers/buy-points/buy-aeroplan-points-bonus/
   valid_to: '2026-11-18'
-- bonus_pct: 45
-  price_aud_per_1000: 31.9
-  seen: '2026-12-01'
-  source: https://upgradedpoints.com/news/buy-marriott-bonvoy-points/
-  valid_to: '2026-12-14'
 - price_aud_per_1000: 19.65
   seen: '2026-12-04'
   source: https://buy.points.com/marketing/aeroplan_kilo/index.html

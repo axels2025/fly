@@ -9,6 +9,7 @@ of the bookings' own durations plus the waits between bookings, so time zones ne
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import re
 from dataclasses import dataclass, field
 
@@ -34,6 +35,60 @@ NARROWBODY = re.compile(r"\b(737|7M8|A?3(19|20|21)(neo)?|A220|E1[79]\d|E2|CRJ|Em
 
 DEFAULTS = {"max_hours": 30, "long_wait_hours": 6, "min_self_transfer_hours": 3, "narrowbody_hours": 3,
             "early_hour": 6, "tie_aud_pp": 150}
+
+
+# Stops the travellers accept. Unlike the comfort flags these are strict: a trip that breaks them is not shown.
+STOPS = {
+    "max_wait_hours": 6,  # longer than this must be a real city stop
+    "min_stopover_hours": 24,
+    "max_stopover_hours": 48,
+    "stopover_airports": ["BKK", "DMK", "SIN", "HAN", "DOH", "DXB", "DWC", "SHJ", "AUH", "MCT", "BAH", "KWI",
+                          "RUH", "JED", "DMM", "AMM"],
+}
+
+
+def stop_rules(rules: dict | None) -> dict:
+    return {**STOPS, **((rules or {}).get("stops") or {})}
+
+
+def stop_problem(flights: list[dict], rules: dict | None = None) -> str | None:
+    """Why the stops in one direction are not acceptable, or None. Unknown times count as a problem."""
+    r = stop_rules(rules)
+    for a, b in itertools.pairwise(flights):
+        m, where = _gap(a, b), city(a.get("to"))
+        if m is None:
+            return f"unknown connection time in {where}"
+        if m < 0:
+            return f"doesn't connect in {where}"
+        if m <= r["max_wait_hours"] * 60:
+            continue
+        if m < r["min_stopover_hours"] * 60:
+            return f"{hours(m)} wait in {where}"
+        if m > r["max_stopover_hours"] * 60:
+            return f"{hours(m)} stop in {where}"
+        if a.get("to") not in r["stopover_airports"]:
+            return f"{hours(m)} stop in {where}, not a stopover city"
+    return None
+
+
+def directions(flights: list[dict], stay_days: int = 5) -> list[list[dict]]:
+    """Split a return itinerary at the stay in Europe (any gap of 5+ days)."""
+    parts: list[list[dict]] = []
+    for f in flights:
+        gap = _gap(parts[-1][-1], f) if parts else None
+        if not parts or (gap is not None and gap >= stay_days * 1440):
+            parts.append([])
+        parts[-1].append(f)
+    return parts
+
+
+HOME = ("MEL", "AVV")
+
+
+def own_flight(*airports: str) -> str:
+    """Reminder that getting between home and another departure airport isn't in the price. Empty from home."""
+    away = [city(a) for a in dict.fromkeys(airports) if a not in HOME]
+    return f" · plus your own flights {city(HOME[0])}–{' and '.join(away)}" if away else ""
 
 
 def comfort_rules(rules: dict | None) -> dict:

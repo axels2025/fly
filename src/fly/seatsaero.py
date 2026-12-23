@@ -22,9 +22,13 @@ def _get(path: str, params: dict) -> dict:
     return r.json()
 
 
+class Results(list):
+    truncated = False  # True when more pages existed than were read
+
+
 def cached_search(origins: list[str], dests: list[str], start: str, end: str,
                   cabins: str = "business", max_pages: int = 5) -> list[dict]:
-    out, seen, skip, cursor = [], set(), 0, None
+    out, seen, skip, cursor = Results(), set(), 0, None
     for _ in range(max_pages):
         params = {"origin_airport": ",".join(origins), "destination_airport": ",".join(dests),
                   "start_date": start, "end_date": end, "cabins": cabins, "take": 1000,
@@ -40,6 +44,8 @@ def cached_search(origins: list[str], dests: list[str], start: str, end: str,
         cursor = data.get("cursor", cursor)
         if not data.get("hasMore"):
             break
+    else:
+        out.truncated = True
     return out
 
 

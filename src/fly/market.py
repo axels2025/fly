@@ -8,7 +8,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 
-from . import funding
+from . import funding, itinerary
 from .cash import recent
 from .cashfare import in_window, mixed_cabin, stay_days
 
@@ -43,6 +43,8 @@ class Result:
     valid: bool
     stay: int | None
     deadline: str
+    estimate: bool = False  # only the points purchase is unconfirmed
+    feeder: str = ""  # reminder about unpriced flights within Australia
 
     @property
     def total(self):
@@ -71,15 +73,18 @@ class Result:
         return (
             f"{self.kind} · A${self.total / 2:,.2f} pp · A${self.total:,.2f} for two · "
             f"cash A${self.cash:,.2f}, points used valued at A${self.value:,.2f}{expiry}\n" + " + ".join(parts)
+            + (f" · {self.feeder}" if self.feeder else "")
         )
 
 
-def cash_tickets(records, hours):
+def cash_tickets(records, hours, rules=None):
     for f in records:
         if not f.get("verified") or f["pax"] != 2 or not recent(f["observed_at"], hours):
             continue
         segs = f["segments"]
         if not segs or mixed_cabin(segs) or f["total_aud"] <= 0:
+            continue
+        if any(itinerary.stop_problem(p, rules) for p in itinerary.directions(segs)):
             continue
         b = f.get("back_date") or ""
         d = f["dest"]
@@ -148,11 +153,11 @@ def manual_tickets(quotes, hours, today):
         )
 
 
-def award_tickets(candidates, details, hours, now):
+def award_tickets(candidates, details, hours, now, rules=None):
     """Only dated, flight-specific options can graduate from the estimates note."""
     for c in candidates:
         det = details.get(c.award_id, {})
-        if not recent(det.get("at"), hours) or det.get("updated") != c.updated or not c.updated:
+        if det.get("updated") != c.updated or not c.updated:
             continue
         stamp = dt.datetime.fromisoformat(c.updated).astimezone()
         if not dt.timedelta() <= now.astimezone() - stamp <= dt.timedelta(hours=hours):
@@ -173,6 +178,8 @@ def award_tickets(candidates, details, hours, now):
                 continue
             if any(a["to"] != b["from"] or a["arr"] >= b["dep"] for a, b in itertools.pairwise(fl)):
                 continue
+            if itinerary.stop_problem(fl, rules):
+                continue
             yield Ticket(
                 fl[0]["from"],
                 fl[-1]["to"],
@@ -188,57 +195,34 @@ def award_tickets(candidates, details, hours, now):
             )
 
 
-def compare(tickets, prefs, cfg, accounts, au, eu, stops, today, target=5000):
-    by_origin = defaultdict(list)
-    returns = []
-    outer = []
-    inner = []
+def compare(tickets, prefs, accounts, au, eu, today, target=5000):
+    """Return tickets, and pairs of one-ways. Each direction is a single booking between Australia and Europe."""
+    outs, backs, returns = [], [], []
     for t in tickets:
         if t.deadline and t.deadline < today or t.cash < 0 or t.points < 0 or bool(t.points) != bool(t.program):
             continue
         if t.back:
             if t.origin in au and t.dest in eu and (t.jaw or t.dest) in eu:
                 returns.append(t)
-            elif t.origin in au and t.dest in stops and not t.jaw and t.back_dep:
-                outer.append(t)
-            elif t.origin in stops and t.dest in eu and (t.jaw or t.dest) in eu and t.back_arr:
-                inner.append(t)
-        else:
-            by_origin[t.origin].append(t)
-
-    def paths(start, end, window):
-        for origin in start:
-            for t in by_origin[origin]:
-                if in_window(t.dep, window):
-                    continue
-                if t.dest in end:
-                    yield (t,)
-                elif t.dest in stops:
-                    for u in by_origin[t.dest]:
-                        if u.dest not in end:
-                            continue
-                        wait = dt.datetime.fromisoformat(u.dep) - dt.datetime.fromisoformat(t.arr)
-                        if dt.timedelta(hours=cfg.get("min_transfer_hours", 3)) <= wait <= dt.timedelta(days=7):
-                            yield (t, u)
+        elif t.origin in au and t.dest in eu and not in_window(t.dep, prefs["out_window"]):
+            outs.append(t)
+        elif t.origin in eu and t.dest in au and not in_window(t.dep, prefs["back_window"]):
+            backs.append(t)
 
     @lru_cache(maxsize=8192)
     def quote(prog, amount, rate):
         return funding.fund(prog, amount, accounts.get(prog, []), rate, today)
 
-    def price(parts, stay, position, extra):
+    def price(parts, stay, position):
         need = defaultdict(int)
         rates = {}
         notes = []
-        valid = True
+        valid = funded = True
         deadlines = [t.deadline for t in parts if t.deadline]
-        paid = 2 * (sum(t.cash for t in parts) + position + extra)
+        paid = 2 * (sum(t.cash for t in parts) + position)
         value = 0
         if position:
             notes.append(f"Positioning estimate A${position:,.0f} pp included")
-        if extra:
-            notes.append(
-                f"Separate tickets · bags and buffer nights ≈A${extra:,.0f} pp included. No connection protection."
-            )
         for t in parts:
             if t.warning:
                 notes.append(t.warning)
@@ -250,7 +234,7 @@ def compare(tickets, prefs, cfg, accounts, au, eu, stops, today, target=5000):
         for c in costs.values():
             paid += c.cash
             value += c.value
-            valid &= c.valid
+            funded &= c.valid
             notes.append(c.detail)
             if c.deadline:
                 deadlines.append(c.deadline)
@@ -263,38 +247,8 @@ def compare(tickets, prefs, cfg, accounts, au, eu, stops, today, target=5000):
             notes.append(
                 f"{prog} budget A${space:,.2f} for {n:,} points · ceiling A${max(0, space) * 1000 / n:.2f}/1,000 before rounding"
             )
-        return Result(parts, round(paid, 2), round(value, 2), tuple(notes), valid, stay, min(deadlines, default=""))
-
-    def costs(path):
-        position = prefs["positioning"][path[0].origin] + prefs["positioning"][path[-1].dest]
-        extra = 0
-        for a, b in itertools.pairwise(path):
-            nights = stay_days(a.arr, b.dep)
-            extra += cfg["bags_pp"] + cfg["buffer_night_pp"] * max(1, nights)
-        return position, extra
-
-    # Two independently priced business returns can nest around a stopover in each direction.
-    for a in outer:
-        for b in inner:
-            if (
-                a.dest != b.origin
-                or in_window(a.dep, prefs["out_window"])
-                or in_window(b.back, prefs["back_window"])
-            ):
-                continue
-            stay = stay_days(b.arr, b.back)
-            if not prefs["min_stay"] <= stay <= prefs["max_stay"]:
-                continue
-            times = [(a.arr, b.dep), (b.back_arr, a.back_dep)]
-            if not all(
-                dt.timedelta(hours=cfg.get("min_transfer_hours", 3))
-                <= dt.datetime.fromisoformat(end) - dt.datetime.fromisoformat(start)
-                <= dt.timedelta(days=7)
-                for start, end in times
-            ):
-                continue
-            extras = sum(cfg["bags_pp"] + cfg["buffer_night_pp"] * max(1, stay_days(x, y)) for x, y in times)
-            yield price((a, b), stay, au[a.origin] * 2 + eu[b.dest] + eu[b.jaw or b.dest], extras)
+        return Result(parts, round(paid, 2), round(value, 2), tuple(notes), valid and funded, stay, min(deadlines, default=""), valid and not funded,
+                      itinerary.own_flight(*[x for p in parts for x in (p.origin, p.dest) if x in au]).removeprefix(" · "))
 
     for t in returns:
         stay = stay_days(t.arr, t.back)
@@ -303,15 +257,13 @@ def compare(tickets, prefs, cfg, accounts, au, eu, stops, today, target=5000):
             and not in_window(t.back, prefs["back_window"])
             and prefs["min_stay"] <= stay <= prefs["max_stay"]
         ):
-            yield price((t,), stay, au[t.origin] * 2 + eu[t.dest] + eu[t.jaw or t.dest], 0)
-    backs = list(paths(eu, au, prefs["back_window"]))
+            yield price((t,), stay, au[t.origin] * 2 + eu[t.dest] + eu[t.jaw or t.dest])
     for b in backs:
-        yield price(b, None, *costs(b))
-    for o in paths(au, eu, prefs["out_window"]):
-        pos, extra = costs(o)
-        yield price(o, None, pos, extra)
+        yield price((b,), None, eu[b.origin] + au[b.dest])
+    for o in outs:
+        there = au[o.origin] + eu[o.dest]
+        yield price((o,), None, there)
         for b in backs:
-            stay = stay_days(o[-1].arr, b[0].dep)
+            stay = stay_days(o.arr, b.dep)
             if prefs["min_stay"] <= stay <= prefs["max_stay"]:
-                pos2, extra2 = costs(b)
-                yield price(o + b, stay, pos + pos2, extra + extra2)
+                yield price((o, b), stay, there + eu[b.origin] + au[b.dest])

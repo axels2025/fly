@@ -42,14 +42,22 @@ scopes = ["Mail.Read"]
 enabled = true  # Pro API in use since 2026-12-04 (award sweep). API key → `fly secrets set seatsaero api_key`
 
 [trip]
-# Narrow the active goals for the primary comparison. Wider awards stay in the notes.
-out_month = "2027-04"
-back_month = "2027-09"
+# Leave empty to search the full windows in the Goal notes, or set e.g. "2027-04" to narrow them.
+out_month = ""
+back_month = ""
 gateways = ["FRA", "AMS", "CDG"]
 alternates = ["MEL-MUC", "MEL-DUS", "SYD-CDG", "PER-AMS", "MEL-MAD", "MEL-VIE"]
-via = ["KUL", "BKK", "SIN"]
 watch_return_pp = 6000
-# Estimated hotel and baggage costs per traveller on separate long-haul tickets.
-buffer_night_pp = 120
-bags_pp = 50
+# The best real fare is mentioned in the daily message when it is at or below this (A$ pp return, all-in).
+near_miss_return_pp = 6500
 fresh_hours = 24
+# Award seats seen longer ago than this are not compared or alerted.
+award_fresh_hours = 72
+
+[ignav]
+# Date scans. The 1,000 free requests are a one-off allowance; past them Ignav charges, so total_cap stays below.
+enabled = true
+total_cap = 950
+daily_cap = 28
+run_cap = 4
+third_party = true  # include travel-agency fares

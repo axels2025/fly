@@ -20,17 +20,22 @@ def test_candidate_cost():
     assert unknown_tax.total_pp == 2600.0
 
 
-def test_journeys_need_complete_trip():
+def test_journeys_are_single_bookings():
     from fly.evaluate import build_journeys
     legs = [Candidate("Aeroplan", "MEL-SIN", "2027-04-10", 52500, 20, 150, 2, "SQ"),
             Candidate("KrisFlyer", "SIN-AMS", "2027-04-13", 80000, 20, 200, 2, "SQ"),
-            Candidate("KrisFlyer", "SIN-AMS", "2027-04-30", 80000, 20, 200, 2, "SQ"),  # gap too big
             Candidate("Qatar", "BNE-CDG", "2027-04-12", 120000, 20, 500, 2, "QR")]
-    js = build_journeys(legs, {"MEL", "BNE"}, {"AMS", "CDG"}, {"SIN"}, "outbound")
-    routes = sorted(" ".join(leg.route for leg in j.legs) for j in js)
-    assert routes == ["BNE-CDG", "MEL-SIN SIN-AMS"]
-    combo = next(j for j in js if len(j.legs) == 2)
-    assert combo.total_pp == 52.5 * 20 + 150 + 80 * 20 + 200
+    js = build_journeys(legs, {"MEL", "BNE"}, {"AMS", "CDG"}, "outbound")
+    assert [[leg.route for leg in j.legs] for j in js] == [["BNE-CDG"]]
+
+
+def test_unknown_tax_uses_program_typical_then_600():
+    c = Candidate("A", "MEL-CDG", "2027-04-10", 100000, 20, None, 2, "")
+    assert c.total_pp == 2600
+    c.tax_guess = 900
+    assert c.total_pp == 2900
+    c.taxes_aud_pp = 0
+    assert c.total_pp == 2000
 
 
 def test_funding_plan_caps_and_accounts():
@@ -48,7 +53,7 @@ def test_ground_costs_added_and_unlisted_airports_dropped():
     legs = [Candidate("A", "MEL-IST", "2027-04-10", 100000, 20, 200, 2, ""),
             Candidate("B", "MEL-DUS", "2027-04-10", 110000, 20, 200, 2, ""),
             Candidate("C", "MEL-OPO", "2027-04-10", 50000, 20, 200, 2, "")]
-    js = build_journeys(legs, {"MEL"}, {"IST", "DUS", "OPO"}, set(), "outbound", ground={"IST": 500, "DUS": 0, "MEL": 0})
+    js = build_journeys(legs, {"MEL"}, {"IST", "DUS", "OPO"}, "outbound", ground={"IST": 500, "DUS": 0, "MEL": 0})
     assert [j.europe_airport for j in js] == ["DUS", "IST"]  # IST 2000+200+500 > DUS 2200+200; OPO not listed
     assert js[1].total_pp == 2700 and "IST" in js[1].describe()
 

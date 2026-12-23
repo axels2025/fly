@@ -55,10 +55,6 @@ def cash_trend(rows: list[dict], europe: set[str]) -> list[tuple[str, float, str
         if r.get("kind") == "calendar_rt" and r.get("total_aud") and r.get("route", "")[:3] in AU \
                 and r["route"][4:7] in europe:
             pp, route = r["total_aud"] / (r.get("pax") or 2), r["route"]
-        elif r.get("kind") == "feed" and r.get("trip") == "return" and r.get("price_basis") == "per_person" \
-                and r.get("cabin") == "business" and set(r.get("origins") or []) & AU and r.get("price_aud") \
-                and set(r.get("destinations") or []) & europe:
-            pp, route = float(r["price_aud"]), f"{'/'.join(r['origins'])}-{'/'.join(r.get('destinations') or [])} (advertised)"
         else:
             continue
         day = str(r.get("observed_at", ""))[:10]
@@ -76,6 +72,16 @@ def best_return(outs, backs, min_stay: int, max_stay: int, top: int = 200):
             if min_stay <= stay <= max_stay and (best is None or o[0] + b[0] < best["total"]):
                 best = {"total": round(o[0] + b[0], 2), "stay": stay, "out": o[2], "back": b[2]}
     return best
+
+
+def _fares(agent) -> list[dict]:
+    from . import fares
+    from .cash import CashWatcher
+    prefs = CashWatcher(agent).prefs()
+    if not (prefs["out_window"] and prefs["back_window"]):
+        return []
+    return [{"text": fares.describe(f), "url": f.get("buy_url") or f["source"], "seller": f.get("seller") or "", "checked": f["last_checked"][:10], "by": f["by"],
+             "google": bool(f.get("google_at"))} for f in fares.ranked(_json("best_fares", {}), prefs, agent.rules())[:8]]
 
 
 def collect(agent) -> dict:
@@ -120,6 +126,8 @@ def collect(agent) -> dict:
         "trips": trips,
         "best_case": _json("best_case", {}),
         "watch": _json("trip_watch", {}).get("lines", []),
+        "fares": _fares(agent),
+        "needed": _json("price_needed", {}),
         "promos": agent.live_promos(),
         "promo_best": _json("promo_best", {}).get("best", {}),
         "programs": [
@@ -331,6 +339,15 @@ def render(d: dict) -> str:
         for a in d["awards"])
     watch = "".join(f"<li>{escape(w)}</li>" for w in d["watch"]) or '<li class="muted">Nothing on watch.</li>'
 
+    fare_rows = "".join(
+        f'<li><a href="{escape(f["url"], quote=True)}">{escape(f["text"])}</a> <span class="small muted">checked '
+        f'{f["checked"]} by {f["by"]}{", sold by " + escape(f["seller"]) if f["seller"] else ""}{"" if f["google"] else ", confirm business on every flight"}</span></li>'
+        for f in d["fares"]) or '<li class="muted">None yet.</li>'
+    need_rows = "".join(
+        f'<tr><td>{escape(p)}</td><td class="num">{_per1000(x["need"]) if x["need"] > 0 else "not possible"}</td>'
+        f'<td class="small">{escape(x["trip"])}</td></tr>'
+        for p, x in sorted(d["needed"].items(), key=lambda kv: -kv[1]["need"]))
+
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>fly · dashboard</title>
@@ -350,6 +367,9 @@ def render(d: dict) -> str:
 </div>
 <section><h2>Health</h2><ul>{"".join(health)}</ul></section>
 <section><h2>💸 Points sales running now</h2><div class="cards">{promo_html}</div></section>
+<section><h2>💵 Best real cash returns (dated, one ticket, per person, without flights within Australia)</h2><ul>{fare_rows}</ul></section>
+<section><h2>Points price needed to reach the one-way target</h2>
+<table><tr><th>Program</th><th>A$ per 1,000</th><th>For this trip</th></tr>{need_rows}</table></section>
 <section><h2>Best complete trips (points, per person, return)</h2>{trips}
 <p class="small muted">Funding assumes two accounts (one each). Points are estimates: check balances, caps and rates before buying. Full detail: Obsidian → Trip comparison.</p></section>
 <div class="grid2">

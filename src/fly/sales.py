@@ -10,9 +10,7 @@ import httpx
 from . import llm
 
 PAGES = {
-    "Beat That Flight Melbourne": "https://www.beatthatflight.com.au/deals?city=melbourne",
     "Premium Flights Australia": "https://premium-flights.com/category/cheap-business-class-flights/business-class-deals-from-australia/",
-    "Premium Flights Asia": "https://premium-flights.com/category/cheap-business-class-flights/business-class-deals-from-asia/",
     "FirstClass China Southern": "https://firstclass.com.au/airfare/china-southern-to-europe",
     "FirstClass China Eastern": "https://www.firstclass.com.au/airfare/china-eastern-business-class-to-europe",
     "Flat Beds Oman Air": "https://www.flatbeds.com.au/deals/oman-air-business-class-europe/",
@@ -76,7 +74,7 @@ def poll(w, feeds, state, save, observe, read, gate, validate, system, ua):
                     continue
                 if name not in PAGES and link and urlparse(link).hostname == urlparse(url).hostname:
                     try:
-                        summary = read(link)
+                        summary = read(link, 12000)
                     except httpx.HTTPError:
                         pass
                 if "captcha" in summary.lower() or "verify you are human" in summary.lower():
@@ -84,8 +82,7 @@ def poll(w, feeds, state, save, observe, read, gate, validate, system, ua):
                 data = llm.chat_json(
                     w.a.s,
                     system,
-                    f"Today {today}. Windows {prefs['out_window']} and "
-                    f"{prefs['back_window']}. TITLE {title}\nPOST {summary[:12000]}",
+                    f"Today {today}. TITLE {title}\nPOST {summary[:12000]}",
                 )
                 if not isinstance(data.get("deals"), list):
                     raise TypeError("invalid extraction")

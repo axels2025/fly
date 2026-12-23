@@ -16,6 +16,10 @@ buy_price_checked: '2026-12-16T03:34:37'
 buy_price_source: https://www.virginatlantic.com/en-US/flying-club/earn-points/buy-points?bid=993474932&cid=PDM529486
 buy_price_valid_to: '2026-12-31'
 last_promo_seen: '2026-12-09'
+price_currency: GBP
+price_note: Australian Frequent Flyer (an Australian site) quotes the pound price
+  for its readers. The US price is dearer. Confirm on your own account before buying.
+  New accounts need at least one earlier transaction.
 promo_history:
 - bonus_pct: 70
   price_aud_per_1000: 22.37
@@ -37,11 +41,6 @@ promo_history:
   seen: '2026-09-01'
   source: https://www.australianfrequentflyer.com.au/buy-virgin-atlantic-points/
   valid_to: '2026-10-04'
-- bonus_pct: 45
-  price_aud_per_1000: 31.9
-  seen: '2026-12-01'
-  source: https://upgradedpoints.com/news/buy-marriott-bonvoy-points/
-  valid_to: '2026-12-14'
 - price_aud_per_1000: 16.47
   seen: '2026-12-05'
   source: https://onemileatatime.com/?p=258039%3Fomaat_guid%3D1795497891

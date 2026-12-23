@@ -27,7 +27,6 @@ FIELDS = {
     "promo_alert_max_vs_best": ("rules", "promo_alert_max_vs_best", "float"),
     "gateways": ("trip", "gateways", "codes"),
     "alternates": ("trip", "alternates", "routes"),
-    "via": ("trip", "via", "codes"),
     "watch_return_pp": ("trip", "watch_return_pp", "int"),
 }
 LABELS = {
@@ -42,7 +41,6 @@ LABELS = {
     "promo_alert_max_vs_best": "…or within this factor of the best sale seen (1.15 = 15%)",
     "gateways": "European gateways for cash searches",
     "alternates": "Other routes to check (e.g. MEL-MUC)",
-    "via": "Asian hubs for split trips",
     "watch_return_pp": "Cash watch: show returns up to (A$ pp)",
 }
 

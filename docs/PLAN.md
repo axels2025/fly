@@ -3,7 +3,7 @@
 **Mission:** get two travellers to Europe and back in business class, for **60–80% less than the cash fare**, and **without credit cards**.
 - Outbound 5–25 Apr 2027, BNE/SYD/MEL → AMS/FRA/BER/BRU/CDG.
 - Return 20 Sep – 10 Oct 2027, anywhere in Europe → BNE/SYD/MEL.
-- Stopovers in SIN/BKK/HAN welcome.
+- One booking per direction. Stops up to 6 h, or 24–48 h in BKK/SIN/HAN or the Middle East.
 
 Find discounted ways to buy or earn the right points across **every loyalty program in oneworld, Star Alliance and SkyTeam** (55 programs in `vault/Programs`, tiered A/B/C), and alert the humans to act. The humans open new accounts when the agent makes the case.
 
@@ -85,8 +85,7 @@ Design: `vault/Strategy/Cash Fares Research.md`, revised after an independent re
 - [ ] Later:
   - Europe→AU one-way sweeps (automatic once Google lists the dates, ~Dec 2026–Jan 2027);
   - newsletters (Beat That Flight, Flight Hacks) via a dedicated mailbox;
-  - **Ignav trial** (next, with the admin): sign up (1,000 free requests, no card), `fly secrets set ignav api_key`; run ~20 identical queries on Ignav vs SerpApi (business, 2 adults, MEL/SYD/PER → FRA/AMS/CDG, April; with and without `allow_third_party`). Check: AUD via market "AU", per-person vs total, coverage, cheaper agency fares. If good: Ignav for daily sweeps (~US$1/month), SerpApi only for Google's typical-price range;
-  - Asia-start for the return (EU→Asia business + economy home).
+- [x] 2026-12-23: Ignav date scans over the full windows, with a named seller required. Asia-start and split trips removed. Strict stop rules.
 - [ ] Phase 3 (if useful): Telegram instead of ntfy (two-way). Multi-user only after checking the seats.aero and SerpApi terms.
 
 ### Phase 6 — Hardening

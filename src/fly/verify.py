@@ -5,7 +5,7 @@ import itertools
 import json
 from urllib.parse import urlencode
 
-from . import serpapi
+from . import itinerary, serpapi
 from .cashfare import Fare, in_window, mixed_cabin, stay_days
 
 
@@ -26,7 +26,7 @@ def eligible(item, row, prefs):
         return False
 
 
-def options(data, origin, dest, day):
+def options(data, origin, dest, day, rules=None):
     for choice in sorted(serpapi.flatten(data), key=lambda it: it["price"] or 1e9):
         segs = choice["segments"]
         if not segs or not choice["price"] or choice["price"] <= 0 or mixed_cabin(segs):
@@ -43,10 +43,12 @@ def options(data, origin, dest, day):
             continue
         if any(x["to"] != y["from"] or x["arr"] >= y["dep"] for x, y in itertools.pairwise(segs)):
             continue
+        if itinerary.stop_problem(segs, rules):
+            continue
         yield choice
 
 
-def search(search_fn, item, row, prefs):
+def search(search_fn, item, row, prefs, rules=None):
     if not eligible(item, row, prefs):
         return None
     o, d = item["route"].split("-")
@@ -74,7 +76,7 @@ def search(search_fn, item, row, prefs):
     data = search_fn(params, fresh=True)
     if data is None:
         raise serpapi.BudgetExceeded("verification deferred")
-    for out in options(data, o, d, a):
+    for out in options(data, o, d, a, rules):
         segs, total = out["segments"], out["price"]
         if b:
             if not out["departure_token"]:
@@ -85,7 +87,7 @@ def search(search_fn, item, row, prefs):
             selected = search_fn({**params, "departure_token": out["departure_token"]}, fresh=True)
             if selected is None:
                 raise serpapi.BudgetExceeded("return verification deferred")
-            inbound = next(options(selected, ret, o, b), None)
+            inbound = next(options(selected, ret, o, b, rules), None)
             if not inbound:
                 return None
             segs = segs + inbound["segments"]

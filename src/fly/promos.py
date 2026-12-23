@@ -56,7 +56,8 @@ def live(programs: dict, covered_sources: set[str], today: dt.date | None = None
     return sorted(out, key=lambda p: p.price)
 
 
-def alert_text(p: Promo, best: tuple[float, str] | None = None, target_oneway: float | None = None) -> str:
+def alert_text(p: Promo, best: tuple[float, str] | None = None, target_oneway: float | None = None,
+               needed: float | None = None) -> str:
     """best: cheapest one-way business trip pp that uses this program at the sale price, and its description."""
     bits = [f"💸 **{p.program}** sale · A${p.price:.2f}/1000"]
     if p.off_base:
@@ -69,6 +70,8 @@ def alert_text(p: Promo, best: tuple[float, str] | None = None, target_oneway: f
         verdict = "✅ meets" if best[0] <= target_oneway else "❌ above"
         lines.append(f"   Best trip using it: ≈A${best[0]:,.0f} pp one way, {verdict} the A${target_oneway:,.0f} target"
                      f"\n   {best[1]}")
+        if needed and needed < p.price:
+            lines.append(f"   This program meets the target at A${needed:.2f}/1000 or less")
     elif p.covered:
         lines.append("   No complete trip uses it in the latest award sweep.")
     if not p.covered:

@@ -23,11 +23,6 @@ promo_history:
   seen: '2025-03-10'
   source: https://princeoftravel.com/deals/buy-atmos-rewards-points/
   valid_to: '2025-03-16'
-- bonus_pct: 45
-  price_aud_per_1000: 31.9
-  seen: '2026-12-01'
-  source: https://awardwallet.com/hotels/marriott-bonvoy/buy-marriott-points/
-  valid_to: '2026-12-14'
 - price_aud_per_1000: 28.41
   seen: '2026-12-04'
   source: https://pointledger.fyi/guides/atmos-rewards-up-to-100-bonus-1-88c-pt-6b10566d-guide

@@ -53,7 +53,7 @@ RT = {"kind": "rt", "route": "MEL-FRA"}
 
 
 def trips(tickets, accounts=None):
-    return [x for x in market.compare(tickets, PREFS, CFG, accounts or {}, AU, EU, {"KUL"}, TODAY) if x.stay]
+    return [x for x in market.compare(tickets, PREFS, accounts or {}, AU, EU, TODAY) if x.stay]
 
 
 def response(back=False, price=9500, cabin="Business Class", origin=None):
@@ -227,14 +227,12 @@ def test_household_price_once_and_break_even():
     assert trips([OUT, replace(BACK, program="", points=0, cash=2150)])[0].total == 9900
 
 
-def test_real_arrival_and_buffer():
+def test_real_arrival_and_no_split_via_asia():
     late = replace(OUT, arr="2027-04-25T08:00")
     assert not trips([late, BACK])
     hub = replace(OUT, dest="KUL", cash=700)
-    onward = replace(OUT, origin="KUL", dep="2027-04-11T08:00", arr="2027-04-12T08:00", cash=1600)
-    assert not trips([hub, onward, BACK])
-    r = trips([hub, replace(onward, dep="2027-04-11T11:00"), BACK], {"Air": [ACCOUNT]})[0]
-    assert r.total == 2 * (2300 + 2100 + CFG["bags_pp"] + CFG["buffer_night_pp"])
+    onward = replace(OUT, origin="KUL", dep="2027-04-11T11:00", arr="2027-04-12T08:00", cash=1600)
+    assert not trips([hub, onward, BACK], {"Air": [ACCOUNT]})  # two bookings one way are never a trip
 
 
 def test_velocity_tiers_expiry_and_cap():
@@ -364,6 +362,8 @@ def test_cash_only_watch_digest(agent):
     assert not agent._push.called
     agent.daily_digest(force=True)
     assert "11,200" in agent._push.call_args.args[1]
+    agent.daily_digest(force=True)  # unchanged watch: no second message
+    assert agent._push.call_count == 1
 
 
 def test_exact_match_requires_two_and_numbers():
@@ -467,7 +467,13 @@ def test_manual_source_lead_and_retry(agent, monkeypatch):
     monkeypatch.setattr(sales.llm, "chat_json", mock)
     assert w.poll_feeds() == 0 and w.poll_feeds() == 1 and w.poll_feeds() == 0
     assert len(cash._state("cash_queue", [])) == 1
-    assert "Advertised only" in board.publish(agent, offline=True)
+    # An advert only triggers a real search: its price is never shown or sent.
+    text = board.publish(agent)
+    w.write_note()
+    note = (agent.v.root / "Cash Fares" / "Cash Fares Latest.md").read_text()
+    assert "Advertised" not in text + note and "5,800" not in text + note and "5800" not in note
+    assert not cash._state("trip_watch", {})["lines"]
+    agent.daily_digest(force=True)
     assert not agent._push.called
 
 
@@ -488,28 +494,19 @@ def test_manual_linked_account_cannot_be_reused(agent):
         board.publish(agent)
 
 
-def test_nested_business_returns_and_buffer():
+def test_nested_returns_via_asia_are_not_trips():
     outer = replace(OUT, dest="KUL", cash=1800, back="2027-09-25", back_dep="2027-09-25T12:00")
-    inner = replace(
-        OUT,
-        origin="KUL",
-        dep="2027-04-12T10:00",
-        arr="2027-04-13T09:00",
-        cash=2000,
-        back="2027-09-22",
-        back_arr="2027-09-23T10:00",
-    )
-    r = trips([outer, inner])[0]
-    assert r.total == 2 * (1800 + 2000 + 2 * CFG["bags_pp"] + 3 * CFG["buffer_night_pp"])
-    assert not trips([outer, replace(inner, back_arr="2027-09-25T11:15")])
+    inner = replace(OUT, origin="KUL", dep="2027-04-12T10:00", arr="2027-04-13T09:00", cash=2000, back="2027-09-22",
+                    back_arr="2027-09-23T10:00")
+    assert not trips([outer, inner])
 
 
-def test_gateway_pair_is_scheduled_once(agent):
+def test_asia_routes_are_never_searched(agent):
     w = cash.CashWatcher(agent)
-    jobs = w.gateway_jobs({"kind": "rt", "route": "KUL-FRA", "verify": PAIR})
-    assert jobs[0]["route"] == "MEL-KUL"
-    assert jobs[0]["verify"] == {"outbound_date": "2027-04-08", "return_date": "2027-09-22"}
-    assert not w.gateway_jobs(jobs[0])
+    assert w.one_ticket("MEL-FRA") and w.one_ticket("FRA-MEL")
+    assert not w.one_ticket("KUL-FRA") and not w.one_ticket("MEL-KUL")
+    for _, task in schedule.rotation(PREFS, CFG, 42):
+        assert not {"KUL", "SIN", "BKK", "HAN"} & set(task["route"].replace(",", "-").split("-"))
 
 
 def test_scheduled_cycle_isolated_without_planner(agent, monkeypatch, tmp_path):
@@ -571,7 +568,8 @@ def test_award_sweep_separates_september_and_unknown_seats(agent, monkeypatch):
         ("2027-04-05", "2027-04-30"),
         ("2027-05-01", "2027-05-10"),
         ("2027-09-15", "2027-09-30"),
-        ("2027-10-01", "2027-11-16"),
+        ("2027-10-01", "2027-10-31"),
+        ("2027-11-01", "2027-11-16"),
     ]
     unknown = []
     result = seatsaero.business_with_seats(

@@ -22,6 +22,8 @@ class Candidate:
     options: list = field(default_factory=list)  # flight options (itinerary.from_seatsaero_trip), if checked
 
     updated: str = ""
+    blocked: str = ""  # why none of its flights are acceptable, once they have been checked
+    tax_guess: float | None = None  # typical tax for this program, used until the real one is known
 
     @property
     def points_cost_pp(self) -> float:
@@ -29,8 +31,9 @@ class Candidate:
 
     @property
     def total_pp(self) -> float:
-        # Unknown taxes: assume a conservative A$600 pp so we never under-state the cost.
-        return self.points_cost_pp + (self.taxes_aud_pp if self.taxes_aud_pp is not None else 600)
+        # Real taxes first, then what this program usually charges, then a cautious A$600.
+        tax = next((x for x in (self.taxes_aud_pp, self.tax_guess) if x is not None), 600)
+        return self.points_cost_pp + tax
 
 
 GREEN_BANDS = ("urgent", "high", "normal")
@@ -98,7 +101,9 @@ class Journey:
 
     @property
     def workable(self) -> bool:
-        """False only when the checked flights can't connect; unchecked journeys count as workable."""
+        """False when checked flights can't connect or break the stop rules; unchecked journeys count as workable."""
+        if any(leg.blocked for leg in self.legs):
+            return False
         p = self.plan()
         return p is None or p.workable
 
@@ -111,59 +116,29 @@ class Journey:
         out = " + ".join(f"{leg.route} {leg.date} ({leg.program}, {leg.points_pp:,} pts)" for leg in self.legs)
         if self.ground_pp:
             out += f" + ~A${self.ground_pp:,.0f} pp positioning ({self.positioning})"
-        return out
+        return out + self.own_flight
 
     @property
     def positioning(self) -> str:
-        parts = []
-        if self.au_airport != "MEL":
-            parts.append(f"MEL→{self.au_airport}" if self.direction == "outbound" else f"{self.au_airport}→MEL")
-        parts.append(f"{self.europe_airport}→home region" if self.direction == "outbound"
-                     else f"home region→{self.europe_airport}")
-        return ", ".join(parts)
+        """The European end only: flights within Australia are left to the travellers and not priced."""
+        e = self.europe_airport
+        return f"{e}→home region" if self.direction == "outbound" else f"home region→{e}"
+
+    @property
+    def own_flight(self) -> str:
+        from .itinerary import own_flight
+        return own_flight(self.au_airport)
 
 
-def build_journeys(legs: list[Candidate], origins: set[str], dests: set[str], stops: set[str],
-                   direction: str, max_gap_days: int = 7, per_route_limit: int = 3,
-                   ground: dict[str, float] | None = None) -> list[Journey]:
-    """Complete trips only: direct origin→dest awards, or origin→stop + stop→dest within max_gap_days.
+def build_journeys(legs: list[Candidate], origins: set[str], dests: set[str], direction: str,
+                   per_route_limit: int = 3, ground: dict[str, float] | None = None) -> list[Journey]:
+    """Awards that cover Australia ↔ Europe on one booking. Two separate awards via Asia are never combined.
 
     ground: extra A$ pp to reach each end airport (economy positioning flight etc.); journeys whose start or end
     airport is not listed are dropped. Both ends are added.
     """
-    import datetime as dt
-
-    def split(c: Candidate) -> tuple[str, str]:
-        a, b = c.route.split("-")
-        return a, b
-
-    out: list[Journey] = []
-    first = [c for c in legs if split(c)[0] in origins and split(c)[1] in stops]
-    second = [c for c in legs if split(c)[0] in stops and split(c)[1] in dests]
-    for c in legs:
-        a, b = split(c)
-        if a in origins and b in dests:
-            out.append(Journey(direction, [c]))
-    # Keep distinct starting airports, dates and programmes through positioning.
-    best_first: dict[tuple, Candidate] = {}
-    for c in first:
-        k = (split(c)[1], c.date, split(c)[0], c.program)
-        if k not in best_first or c.total_pp < best_first[k].total_pp:
-            best_first[k] = c
-    best_second: dict[tuple, Candidate] = {}
-    for c in second:
-        k = (split(c)[0], split(c)[1], c.date, c.program)
-        if k not in best_second or c.total_pp < best_second[k].total_pp:
-            best_second[k] = c
-    onward = {}
-    for (stop, _, day, _program), leg in best_second.items():
-        onward.setdefault((stop, day), []).append(leg)
-    for (stop, d1, _origin, _prog), c1 in best_first.items():
-        day1 = dt.date.fromisoformat(d1)
-        for gap in range(max_gap_days + 1):
-            day = str(day1 + dt.timedelta(days=gap))
-            for c2 in onward.get((stop, day), []):
-                out.append(Journey(direction,[c1,c2]))
+    out = [Journey(direction, [c]) for c in legs
+           if c.route.split("-")[0] in origins and c.route.split("-")[1] in dests]
     if ground is not None:
         out = [j for j in out if j.start in ground and j.end in ground]
         for j in out:

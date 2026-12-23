@@ -3,7 +3,7 @@
 import datetime as dt
 from itertools import chain
 
-from . import market, sales, schedule
+from . import fares, market, schedule
 from .cash import CashWatcher, _set_state, _state, recent
 from .cashfare import should_realert
 
@@ -31,31 +31,6 @@ def report(result, cash, economy):
     return "\n".join(lines)
 
 
-def leads(w, now):
-    prefs = w.prefs()
-    for d in _state("sale_leads", {}).values():
-        if not recent(d["observed_at"], 168) or not sales.applicable(d, prefs, str(now.date())):
-            continue
-        if d["trip"] != "return" or d.get("inbound") or d["price_basis"] == "unknown" or not d["price_aud"]:
-            continue
-        o, z = d["route"].split("-")
-        if o in w.asia() or o not in prefs["positioning"] or z not in prefs["positioning"]:
-            continue
-        item = {"kind": "rt", "claim": d}
-        if not w.prepare(item):
-            continue
-        price = d["price_aud"] / (2 if d["price_basis"] == "total" else 1) + 2 * (
-            prefs["positioning"][o] + prefs["positioning"][z]
-        )
-        if price > w.cfg["watch_return_pp"]:
-            continue
-        deadline = dt.date.fromisoformat(item["window"][1]) - dt.timedelta(days=d.get("advance_days", 0))
-        yield (
-            f"Advertised only · {d['route']} ≈A${price:,.0f} pp · check by "
-            f"{min(str(deadline), d.get('sale_ends') or str(deadline))} · {d['source']}"
-        )
-
-
 def publish(agent, offline=False):
     w = CashWatcher(agent)
     cfg = w.cfg
@@ -74,14 +49,12 @@ def publish(agent, offline=False):
     cands, _ = agent._candidates(_state("awards_latest", []))
     details = _state("trip_detail_cache", {})
     au, eu = agent.au_airports(), agent.europe_airports()
-    stops = set(cfg["via"]).union(*(g.get("stopovers_ok", []) for g in agent.goals()))
     tickets = chain(
-        market.cash_tickets(_state("cash_verified", {}).values(), hours),
+        market.cash_tickets(_state("cash_verified", {}).values(), hours, rules),
         market.manual_tickets(agent.s.raw.get("quotes", []), hours, today),
-        market.award_tickets(cands, details, hours, now),
+        market.award_tickets(cands, details, cfg.get("award_fresh_hours", 72), now, rules),
     )
-    cfg = {**cfg, "min_transfer_hours": rules.get("comfort", {}).get("min_self_transfer_hours", 3)}
-    candidates = market.compare(tickets, prefs, cfg, accounts, au, eu, stops, today, target)
+    candidates = market.compare(tickets, prefs, accounts, au, eu, today, target)
     best = {}
     for r in candidates:
         direction = "return trip" if r.stay else "outbound" if r.tickets[0].origin in au else "inbound"
@@ -104,7 +77,8 @@ def publish(agent, offline=False):
         "# Trip comparison",
         f"{now:%Y-%m-%d %H:%M} · two adults · A${target:,} pp return",
         f"{prefs['out_window'][0]} to {prefs['out_window'][1]} and {prefs['back_window'][0]} to {prefs['back_window'][1]}",
-        "Business on long sectors. Positioning estimates may include economy feeders.",
+        "Business on long sectors, one booking per direction. Stops up to 6 hours, or 24–48 hours in a stopover city.",
+        "Positioning estimates may include economy feeders.",
         "See [[Cash Fares Latest]] and [[Award Space Latest]] for search coverage and wider dates.",
     ]
     for valid, label in [
@@ -119,7 +93,8 @@ def publish(agent, offline=False):
             lines.extend(["", report(r, cash, w.economy_ref()).replace("\n", "  \n")])
             if r.stay and r.total <= 2 * cfg["watch_return_pp"] and (not valid or r.total > 2 * target):
                 watch.append(("" if valid else "Check funding · ") + r.describe())
-    watch += list(leads(w, now))
+    book = fares.ranked(_state("best_fares", {}), prefs, rules)
+    lines += ["## Best real fares found", *w.fare_lines()]
     lines.append("## Other cash leads · unverified")
     for name, price in _state("cash_best", {}).items():
         if (
@@ -129,7 +104,7 @@ def publish(agent, offline=False):
             and price["date"].startswith(cfg["out_month"])
             and price["back"].startswith(cfg["back_month"])
             and (price["per_direction"] * 2 <= cfg["watch_return_pp"] or price.get("drop"))
-            and not price.get("separate")
+            and w.one_ticket(name.split(":")[1])
             and name.split(":")[1].split("-")[-1] in eu
         ):
             line = f"Calendar only · {name[3:]} {price['date']} / {price['back']} ≈A${2 * price['per_direction']:,.0f} pp"
@@ -137,28 +112,6 @@ def publish(agent, offline=False):
             if not cash or price["per_direction"] * 4 < cash.total:
                 watch.append(("Price drop · " if price.get("drop") else "") + line)
     lines += ["## Cash and points watch", *watch, "## Coverage", *warnings]
-    if warnings:
-        watch.append("Coverage · " + " / ".join(warnings[:3]))
-    lines.append("## Economy to Asia plus business · separate tickets")
-    for fare in _state("cash_verified", {}).values():
-        origin = fare["origin"]
-        if (
-            origin in w.asia()
-            and fare["dest"] in eu
-            and not fare["back_date"]
-            and recent(fare["observed_at"], hours)
-        ):
-            price = (
-                fare["total_aud"] / 2
-                + w.asia()[origin]
-                + eu[fare["dest"]]
-                + cfg["bags_pp"]
-                + cfg["buffer_night_pp"]
-            )
-            line = f"Mixed cabin · MEL–{origin} economy, {origin}–{fare['dest']} business · ≈A${price:,.0f} pp incl. bags and buffer · {fare['source']}"
-            lines.append(line)
-            if price <= w.economy_ref() + rules.get("separate_ticket_premium_aud_pp", {}).get("urgent", 400):
-                watch.append(line)
     lines.append("## Seats to check manually · counts unknown")
     lines += [
         f"- {x['route']} {x['date']} {x['source']} {x['points']} points"
@@ -171,15 +124,28 @@ def publish(agent, offline=False):
     if offline:
         return text
     (agent.v.root / "Trip comparison.md").write_text(text)
-    _set_state("trip_watch", {"at": now.isoformat(), "lines": watch})
+    near = book[0] if book and book[0]["landed_pp"] <= w.near_miss() else None
+    fare = near and {"pp": near["landed_pp"], "line": "Best real fare · " + fares.describe(near)
+                    + fares.sold_by(near)}
+    _set_state("trip_watch", {"at": now.isoformat(), "lines": watch, "fare": fare})
     if agent.dry_run:
         return "Compared trips (dry run)"
     sent = _state("trip_alerts", {})
     hits = sorted(
-        (r for r in best.values() if r.valid and r.total <= 2 * (target if r.stay else rules["notify_max_aud_pp"])),
+        (r for r in best.values() if (r.valid or r.estimate) and r.total <= 2 * (target if r.stay else rules["notify_max_aud_pp"])),
         key=lambda r: (not bool(r.stay), r.total),
     )
     issued = set()
+    # A date-scan fare under target that Google hasn't confirmed yet (its quota may be used up) is still worth a look.
+    top = next((f for f in book if f["landed_pp"] <= target and recent(f["last_checked"], hours)), None)
+    if top and not (cash and cash.total <= 2 * target):
+        k = "fare:" + fares.key(top["route"], top["out"], top["back"], top["jaw"])
+        if should_realert(sent.get(k), top["landed_pp"], now):
+            agent._push(f"🟢 return · A${top['landed_pp']:,.0f} pp · business for two",
+                        f"{fares.describe(top)}{fares.sold_by(top)}\n[Compare on Google Flights]({top['source']})", "urgent")
+            sent[k] = {"at": now.isoformat(), "per_direction": top["landed_pp"]}
+            _set_state("trip_alerts", sent)
+            issued.add("return")
     for r in hits:
         group = "return" if r.stay else r.tickets[0].dep[:7]
         if group in issued or not should_realert(sent.get(r.key), r.total / 2, now):
@@ -187,9 +153,12 @@ def publish(agent, offline=False):
         if cash and r.stay and r.total > cash.total:
             continue
         label = "return" if r.stay else "one way"
-        agent._push(
-            f"🟢 {label} · A${r.total / 2:,.2f} pp · business for two", report(r, cash, w.economy_ref()), "urgent"
-        )
+        title = f"🟢 {label} · A${r.total / 2:,.2f} pp · business for two"
+        text = report(r, cash, w.economy_ref())
+        if r.estimate:
+            title = f"🟢 {label} · about A${r.total / 2:,.0f} pp with points · check first"
+            text = "Before buying points, confirm both seats and the price your own account pays.\n" + text
+        agent._push(title, text, "high" if r.estimate else "urgent")
         sent[r.key] = {"at": now.isoformat(), "per_direction": r.total / 2}
         _set_state("trip_alerts", sent)
         issued.add(group)

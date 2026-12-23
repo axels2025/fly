@@ -13,7 +13,7 @@ It runs on your own Mac. There is no hosted service: install it with your own ac
 - **Main trip, all business.** For the goal in your vault (by default an example: two travellers, Australia → Europe in April, home in September/October), fly finds complete return trips. It combines:
   - **award seats** from seats.aero, priced at what the points would cost you to buy *today*, including sale prices;
   - **cash fares** from Google Flights (through SerpApi);
-  - getting to the departure airport, separate-ticket risks, stay length and both travellers.
+  - getting on from the European airport, stop length, stay length and both travellers.
 - **Points sales.** Tracks every program's normal and sale price per 1,000 points, purchase limits and past sales. It sends one alert when a sale is unusually good, including the best trip that sale would buy.
 - **Best case.** Shows what the same seats would cost if every program were at its best-ever sale price: a realistic floor for your target.
 - **Searches for anyone ("watches").** Any route, one way or return, dates, stay length, cabin (economy, premium economy, business, first), number of travellers and a price limit. fly checks points every 2 days and cash fares within a monthly allowance, and messages the owner when a price at or below their limit is lower than before.
@@ -30,6 +30,7 @@ It runs on your own Mac. There is no hosted service: install it with your own ac
 | **OpenAI API key** *or* **[Ollama](https://ollama.com)** | yes | For reading pages and planning. Local Ollama (`gemma3:12b`) works without any API cost. |
 | **[seats.aero](https://seats.aero) Pro** | for award seats | About US$10–13/month, personal use. Each user needs their own key. |
 | **[SerpApi](https://serpapi.com)** | for cash fares | Free plan: 250 searches/month. fly budgets them strictly. |
+| **[Ignav](https://ignav.com)** | optional | Scans every date and names the seller. 1,000 free requests, once; fly stops at 950. |
 | **Telegram bot** (free, via @BotFather) or **ntfy** | for alerts | Pushover and email (SMTP, e.g. a Gmail app password) also work. |
 | **[Obsidian](https://obsidian.md)** | optional | The vault is plain Markdown; Obsidian just makes it pleasant to read. |
 | **Cloudflare** account and a domain | optional | Only if family should open the web pages from outside your home. |
@@ -52,6 +53,7 @@ ln -s ~/Documents/fly-vault vault           # or set [vault] path in config/sett
 uv run fly secrets set openai api_key       # or use Ollama: [llm] provider = "ollama"
 uv run fly secrets set seatsaero api_key
 uv run fly secrets set serpapi api_key
+uv run fly secrets set ignav api_key        # optional date scans
 uv run fly secrets set telegram bot_token   # then: uv run fly telegram setup
 uv run fly secrets check
 
@@ -103,7 +105,7 @@ Personal overrides go in `config/settings.local.toml`, which is never committed.
 | Loop and planning | `agent.py` (run cycle, LLM planner, research, digest), `llm.py` (OpenAI or Ollama, one client) |
 | Data sources | `seatsaero.py` (award seats), `serpapi.py` (Google Flights, hard monthly/daily/run budget and cache), `web.py` (RSS and headless page text), `sales.py` (sale posts as leads only), `fx.py` (currency) |
 | Deterministic maths | `evaluate.py` (journeys, bands), `market.py` (combining tickets), `funding.py` (points needed vs. purchase limits), `cashfare.py`, `sameflight.py`, `verify.py`, `itinerary.py`, `promos.py` (sales), `watches.py` (flexible searches) |
-| Main trip cash search | `cash.py` (sale discovery, calendar sweeps, verification), `schedule.py` (search rotation), `board.py` (whole-trip comparison) |
+| Main trip cash search | `scan.py` and `ignav.py` (date scans, sellers), `fares.py` (best real fares), `cash.py` (sale discovery, calendar sweeps, verification), `schedule.py` (search rotation), `board.py` (whole-trip comparison) |
 | Memory | `vault.py` (Obsidian notes with YAML frontmatter; schema in `vault-template/Home.md`), `state/` (JSON caches and history, not in git) |
 | People and messages | `people.py` (profiles, invite links, per-person delivery), `notify.py` (Telegram, ntfy, Pushover, email), `telegram_bot.py` (chat commands) |
 | Web | `dashboard.py` (static page from saved data), `webapp.py` (pages, passcode sessions, Cloudflare Access JWT check), `settings_edit.py` (edits notes in place, keeps comments, logs to Changelog) |
