@@ -12,7 +12,7 @@ from html import escape
 from pathlib import Path
 
 from . import fareview, itinerary
-from .appstyle import CSS, JS
+from .appstyle import CSS, ICON, JS
 from .config import ROOT
 
 STATE = ROOT / "state"
@@ -102,6 +102,7 @@ def collect(agent) -> dict:
         "watch": _json("trip_watch", {}).get("lines", []),
         "fares": fareview.collect(agent),
         "allowance": _allowance(agent),
+        "ignav_days": _json("ignav_usage", {}).get("days", {}),
         "needed": _json("price_needed", {}),
         "promos": agent.live_promos(),
         "promo_best": _json("promo_best", {}).get("best", {}),
@@ -192,15 +193,15 @@ def render(d: dict) -> str:
     health.append(f'<li class="{"serious" if stale else "good"}">{"⚠️" if stale else "✅"} Last run {run_age}'
                   f' <span class="muted">({escape(str(d["last_run"]))})</span></li>')
     if d["overdue"]:
-        health.append(f'<li class="warning">⏳ {len(d["overdue"])} sources overdue: '
-                      f'{escape(", ".join(d["overdue"][:8]))}{" …" if len(d["overdue"]) > 8 else ""}</li>')
+        health.append(f'<li><details><summary>{len(d["overdue"])} points pages are waiting for their next check (6 per run)</summary>'
+                      f'{escape(", ".join(d["overdue"]))}</details></li>')
     if d.get("manual"):
         details = "".join(f"<li>{escape(k)} · {escape(v)}</li>" for k, v in d["manual"].items())
-        health.append(f'<li><details><summary>{len(d["manual"])} sources need setup or manual review'
+        health.append(f'<li><details><summary>{len(d["manual"])} points pages fly cannot read by itself'
                       f'</summary><ul>{details}</ul></details></li>')
     health.append(cash_status(d["cash_health"]))
     if d["last_error"]:
-        health.append(f'<li class="muted">Last error {escape(d["last_error"][0])}: <code>{escape(d["last_error"][1])}</code></li>')
+        health.append(f'<li class="muted">Last problem {escape(d["last_error"][0])}: <code>{escape(d["last_error"][1])}</code></li>')
 
     # Promos
     promo_html = "".join(
@@ -225,12 +226,14 @@ def render(d: dict) -> str:
                + (" ✅" if f["fits"] else " ⚠️ needs more than 2 accounts"))
             for f in t["funding"])
         trip_rows.append(
-            f'<tr><td class="{cls}">{icon} {word}</td><td class="num"><b>{_money(t["total"])}</b></td>'
+            f'<tr><td class="{cls}">{icon} {word}</td><td class="num"><b>{_money(t["total"])}</b></td><td class="num">{_money(t.get("sale"))}</td>'
             f'<td>{escape(t["out"])}</td><td>{escape(t["back"])}</td><td class="num">{t.get("stay", "")}</td>'
-            f'<td class="small">{fund}</td></tr>')
-    trips = ("<table><tr><th>Status</th><th>Return pp</th><th>Out</th><th>Back</th><th>Days</th>"
-             f"<th>Points to fund</th></tr>{''.join(trip_rows)}</table>") if trip_rows else '<p class="muted">No complete trips yet.</p>'
+            f'<td class="small">{fund}</td><td class="small">{"<br>".join(escape(x) for x in t.get("doubts", [])) or "—"}</td></tr>')
+    trips = ("<table><tr><th>Status</th><th>Return pp, today</th><th>In a typical sale</th><th>Out</th><th>Back</th><th>Days</th>"
+             f"<th>Points to fund</th><th>Not known yet</th></tr>{''.join(trip_rows)}</table>") if trip_rows else '<p class="muted">No complete trips yet.</p>'
     ever = (d["best_case"].get("best_ever") or {}).get("total")
+    typical = d["best_case"].get("typical") or {}
+    sale_text = f'In a typical sale the cheapest pair fly knows of would cost {_money(typical["total"])}: {escape(typical["out"])}; home {escape(typical["back"])}. ' if typical else ""
 
     # Programs
     prog_rows = "".join(
@@ -253,12 +256,8 @@ def render(d: dict) -> str:
         for p, x in sorted(d["needed"].items(), key=lambda kv: -kv[1]["need"]))
 
     fv = d["fares"]
-    lead = fv["returns"][0] if fv["returns"] else None
-    seen, cards = set(), ""
-    for v in fv["returns"]:
-        route = (v["from"], v["to"], v["home_from"])
-        cards += fareview.card(v, tr, v is lead, best=route not in seen)
-        seen.add(route)
+    lead = next((v for v in fv["returns"] if v["confirmed"]), fv["returns"][0] if fv["returns"] else None)
+    cards = "".join(fareview.card(v, tr, v is lead) for v in fv["returns"])
     cards += "".join(fareview.card(v, d["target_oneway"]) for v in fv["oneways"])
     cards += "".join(fareview.card(v, tr) for v in fv["hidden"])
     codes = [c for c in AU_ORDER if any(v["from"] == c for v in [*fv["returns"], *fv["oneways"], *fv["hidden"]])]
@@ -271,22 +270,40 @@ def render(d: dict) -> str:
             "city": {c: itinerary.city(c) for x in fv["days"] for c in x[0].split("-")}}
     if lead:
         gap = lead["pp"] - tr
-        head = f"The best trip is {_money(lead['pp'])} per person" + (", under your target" if gap <= 0 else f", {_money(gap)} above your target")
+        head = f"The best {"confirmed business trip" if lead["confirmed"] else "trip"} is {_money(lead['pp'])} per person" + (", under your target" if gap <= 0 else f", {_money(gap)} above your target")
     else:
         head = "No real fare fits your dates and stops yet"
+    near = next((v for v in fv["returns"] if v["from"] in itinerary.HOME), None)
+    unsure = lambda v: "" if v["confirmed"] else ", with business not confirmed on every flight"
+    local = ""
+    if lead and not lead["confirmed"]:
+        local = "<p>Business is not confirmed on every flight of this trip.</p>"
+    elif lead and fv["returns"][0] is not lead:
+        v = fv["returns"][0]
+        local = f"<p>{escape(itinerary.city(v['from']))} – {escape(itinerary.city(v['to']))} at {_money(v['pp'])} is cheaper, but business is not confirmed on every flight.</p>"
+    if lead and near and near is not lead:
+        local += f"<p>Leaving from Melbourne itself, the best is {_money(near['pp'])} per person to {escape(itinerary.city(near['to']))}{unsure(near)}.</p>"
+    _, used, cap = d["allowance"][0]
+    recent = [n for day, n in sorted(d["ignav_days"].items()) if day < str(dt.date.today())][-2:]
+    pace = sum(recent) / len(recent) if recent else 0
+    lasts = ""
+    if pace and cap > used:
+        lasts = f'<p class="small muted">At the recent pace the one-off allowance lasts about {round((cap - used) / pace)} more days. After that fly searches with Google Flights only, which covers far fewer dates.</p>'
+    elif cap <= used:
+        lasts = '<p class="small warning">The one-off allowance is used up. fly now searches with Google Flights only, and Check now is off.</p>'
     meters = "".join(f'<p class="small">{escape(name)}: {used:,} of {cap:,}</p><div class="meter"><i style="width:{min(100, used / cap * 100 if cap else 0):.0f}%"></i></div>'
                      for name, used, cap in d["allowance"])
     trouble = '<p class="serious">The regular run has not finished for a while. See Status.</p>' if stale else ""
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="fly">
-<title>fly · trips</title>
+<title>fly · trips</title>{ICON}
 <style>
 {CSS}
 </style></head><body data-csrf="<!--csrf-->"><main>
 <!--nav-->
 <header class="top"><h1>{head}</h1>
-<p>Business class for two, Australia to Europe and back, on one booking. Last search {_ago(d["last_run"])}. fly never books or buys.</p>{trouble}
+<p>Business class for two, Australia to Europe and back, on one booking. Last search {_ago(d["last_run"])}.</p>{local}{trouble}
 {fareview.scale(lead and lead["pp"], tr, d["cash_range"])}</header>
 <div class="tabs" role="tablist" aria-label="Views">
 <button role="tab" data-tab="fares" aria-controls="t-fares">Trips</button><button role="tab" data-tab="days" aria-controls="t-days">When to fly</button>
@@ -294,7 +311,9 @@ def render(d: dict) -> str:
 
 <div class="tab" id="t-fares" role="tabpanel" aria-label="Trips">
 <div class="filters"><label>Leaving from<select id="f-from"><option value="">Anywhere</option>{"".join(opt(c) for c in codes)}</select></label>
-<label>Show<select id="f-kind"><option value="best">Best trip per route</option><option value="return">All return trips</option><option value="oneway">One-way tickets</option><option value="saved">Saved</option><option value="hidden">Hidden</option></select></label></div>
+<label>Show<select id="f-kind"><option value="best">Best trip per route</option><option value="return">All return trips</option><option value="oneway">One-way tickets</option><option value="saved">Saved</option><option value="hidden">Hidden</option></select></label>
+<label>Sort by<select id="f-sort"><option value="pp">Price</option><option value="min">Travel time</option></select></label>
+<label class="chk"><input type="checkbox" id="f-wide"> Only wide-body jets on long flights</label></div>
 {cards}<p id="none" class="muted" hidden>Nothing here with these filters.</p><button id="more" class="ghost" hidden>Show all</button></div>
 
 <div class="tab" id="t-days" role="tabpanel" aria-label="When to fly">
@@ -307,7 +326,7 @@ def render(d: dict) -> str:
 
 <div class="tab" id="t-points" role="tabpanel" aria-label="Points">
 <section><h2>Points sales running now</h2><div class="cards">{promo_html}</div></section>
-<section><h2>Best return trips with points</h2><p class="muted">If every program had its best-ever sale at once, the same seats would cost {_money(ever)} per person.</p>{trips}
+<section><h2>Best return trips with points</h2><p class="muted">Both prices assume you buy every point. {sale_text}If every program had its best-ever sale at once, the same seats would cost {_money(ever)} per person.</p>{trips}
 <p class="small muted">Assumes two accounts, one each. Check balances, limits and prices before buying points.</p></section>
 <section><h2>Points price needed to reach {_money(d["target_oneway"])} one way</h2>
 <table><tr><th>Program</th><th class="num">A$ per 1,000</th><th>For this trip</th></tr>{need_rows}</table></section>
@@ -320,7 +339,7 @@ def render(d: dict) -> str:
 
 <div class="tab" id="t-status" role="tabpanel" aria-label="Status">
 <section><h2>Search health</h2><ul>{"".join(health)}</ul></section>
-<section><h2>Search allowance</h2>{meters}</section>
+<section><h2>Search allowance</h2>{meters}{lasts}</section>
 <section><h2>Being watched</h2><ul>{watch}</ul></section>
 <section><h2>To do</h2>{_todo(d["todo"])}</section></div>
 </main>

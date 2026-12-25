@@ -225,6 +225,12 @@ def _overnight(arr: str | None, minutes: float) -> bool:
     return t <= night <= end
 
 
+def recliner_risk(f: dict, rules: dict | None = None) -> bool:
+    """A long flight on a single-aisle jet, where business is often a recliner."""
+    long = (f.get("min") or 0) >= comfort_rules(rules)["narrowbody_hours"] * 60
+    return bool(f.get("plane") and long and NARROWBODY.search(str(f["plane"])))
+
+
 def issues(p: Plan, rules: dict | None = None) -> list[tuple[int, str, str]]:
     """Comfort flags (never blocking) as (rank, short, long); rank 0 = matters most."""
     c = comfort_rules(rules)
@@ -246,7 +252,7 @@ def issues(p: Plan, rules: dict | None = None) -> list[tuple[int, str, str]]:
             out.append((1, f"self-transfer {where}{risk}",
                         f"self-transfer in {where}, {stay}{risk}: separate bookings, no protection if late"))
         elif m < c["short_connection_minutes"]:
-            out.append((1, f"{hm(m)} to change {where}", f"only {hm(m)} to change planes in {where}"))
+            out.append((1, f"{hm(m)} to change in {where}", f"only {hm(m)} to change planes in {where}"))
         elif _overnight(p.flights[w["i"]]["arr"], m):
             out.append((2, f"overnight wait {where}", f"{hours(m)} overnight wait in {where}"))
         elif m >= c["long_wait_hours"] * 60:
@@ -256,7 +262,7 @@ def issues(p: Plan, rules: dict | None = None) -> list[tuple[int, str, str]]:
         if a != b:
             out.append((5, f"airport change {city(a)}", f"change from {city(a)} ({a}) to {city(b)} ({b}) on your own"))
     for f in p.flights:
-        if f.get("plane") and NARROWBODY.search(str(f["plane"])) and (f.get("min") or 0) >= c["narrowbody_hours"] * 60:
+        if recliner_risk(f, rules):
             out.append((6, f"{short_plane(f['plane']).split()[0]} for {hm(f['min'])} {f['from']}→{f['to']}",
                         (f"{f.get('no') or 'a flight'} {f['from']}→{f['to']} is a {short_plane(f['plane'])} for "
                         f"{hm(f['min'])} (business may be a recliner)")))

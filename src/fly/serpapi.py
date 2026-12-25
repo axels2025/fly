@@ -12,7 +12,7 @@ import json
 
 import httpx
 
-from . import secrets
+from . import secrets, store
 from .config import ROOT
 
 BASE = "https://serpapi.com/search.json"
@@ -57,7 +57,7 @@ def _count(run_id: str) -> None:
     today = dt.date.today().isoformat()
     u["days"][today] = u["days"].get(today, 0) + 1
     STATE.mkdir(exist_ok=True)
-    USAGE.write_text(json.dumps(u, indent=1))
+    store.write(USAGE, u)
 
 
 def reconcile(used_remote: int | None) -> dict:
@@ -66,7 +66,7 @@ def reconcile(used_remote: int | None) -> dict:
     if used_remote is not None and used_remote > u["used"]:
         u["used"] = used_remote
         STATE.mkdir(exist_ok=True)
-        USAGE.write_text(json.dumps(u, indent=1))
+        store.write(USAGE, u)
     return u
 
 

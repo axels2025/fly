@@ -250,6 +250,33 @@ class _AppShim:
         self.v = v
 
 
+SILENT_HOURS = 9  # three missed runs
+
+
+def watchdog(last_run: str | None, warned: dict, now: dt.datetime) -> tuple[str | None, dict]:
+    """The always-on bot watches the scheduled agent. One message when runs stop, one when they are back."""
+    if not last_run:
+        return None, warned
+    quiet = (now - dt.datetime.fromisoformat(last_run[:19])).total_seconds() / 3600
+    if quiet >= SILENT_HOURS and not warned.get("on"):
+        return (f"⚠️ fly's searches have stopped: the last complete run was {round(quiet)} hours ago. "
+                "No new fares are being checked. The Mac may have been asleep or offline. If this lasts, look at "
+                "Status in the app or logs/agent.err."), {"on": True}
+    if quiet < SILENT_HOURS and warned.get("on"):
+        return "✅ fly is searching again.", {}
+    return None, warned
+
+
+def _tell_if_silent(settings) -> None:
+    from . import notify
+    from .agent import _set_state, _state
+    old = _state("watchdog", {})
+    text, new = watchdog(_state("heartbeat", {}).get("last_run"), old, dt.datetime.now())
+    if text:
+        notify.send(settings, "fly", text, priority="high")
+        _set_state("watchdog", new)  # only once it was delivered
+
+
 def listen(poll_seconds: int = 25) -> None:
     """Long-poll forever (launchd keeps it alive). Shares the update offset with the agent's invite check."""
     from . import notify
@@ -259,6 +286,7 @@ def listen(poll_seconds: int = 25) -> None:
     s = load_settings()
     v = Vault(s)
     convo: dict = {}
+    next_look = time.time() + 1200  # after a restart or wake-up, give the agent time for a run first
     while True:
         _set_state("telegram_listener", {"alive": dt.datetime.now().isoformat(timespec="seconds")})
         off = _state("telegram_offset", {}).get("offset")
@@ -267,6 +295,12 @@ def listen(poll_seconds: int = 25) -> None:
         except Exception:  # noqa: BLE001 - network hiccup: wait and retry
             time.sleep(10)
             continue
+        if time.time() >= next_look:
+            next_look = time.time() + 1200
+            try:
+                _tell_if_silent(s)
+            except Exception as e:  # noqa: BLE001 - try again at the next look
+                v.journal(f"⚠️ watchdog message failed: {type(e).__name__}")
         for u in ups:
             _set_state("telegram_offset", {"offset": u["update_id"] + 1})
             try:

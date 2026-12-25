@@ -1,4 +1,5 @@
 import datetime as dt
+import tomllib
 from dataclasses import asdict, replace
 from unittest.mock import Mock
 
@@ -17,7 +18,7 @@ from fly import (
 )
 from fly.agent import Agent
 from fly.cashfare import Fare, assess
-from fly.config import Settings, load_settings
+from fly.config import ROOT, Settings
 from fly.evaluate import Candidate, Journey
 from fly.market import Ticket
 
@@ -32,7 +33,7 @@ PREFS = {
     "max_stay": 180,
     "positioning": {**AU, **EU},
 }
-CFG = load_settings().raw["trip"]
+CFG = tomllib.loads((ROOT / "config" / "settings.toml").read_text())["trip"]  # not this Mac's own settings
 RULES = {
     "green_return_max_aud_pp": 5000,
     "notify_max_aud_pp": 2500,
@@ -330,9 +331,14 @@ def test_option_tax_binding_and_expiry(agent, monkeypatch):
     assert not list(market.award_tickets([leg], details, 24, dt.datetime.now()))
     agent._apply_real_taxes([j])
     assert get.call_count == 1  # stale source stays in the estimates note
+    bad = {k: {**v, "options": [{**o, "flights": [o["flights"][0], {**o["flights"][0], "dep": "2027-10-23T03:45"}]} for o in v["options"]]}
+           for k, v in cash._state("trip_detail_cache", {}).items()}
+    cash._set_state("trip_detail_cache", bad)
+    agent._apply_real_taxes([j])
+    assert get.call_count == 1 and "earlier look" in leg.blocked and not j.workable  # last seen breaking the stop rule
     leg.updated = dt.datetime.now(dt.UTC).isoformat()
     agent._apply_real_taxes([j])
-    assert get.call_count == 2
+    assert get.call_count == 2 and not leg.blocked and j.workable
 
 
 def test_full_replay_and_dry_run_failed_delivery_retry(agent):

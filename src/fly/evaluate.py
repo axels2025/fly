@@ -32,8 +32,11 @@ class Candidate:
     @property
     def total_pp(self) -> float:
         # Real taxes first, then what this program usually charges, then a cautious A$600.
-        tax = next((x for x in (self.taxes_aud_pp, self.tax_guess) if x is not None), 600)
-        return self.points_cost_pp + tax
+        return self.points_cost_pp + self.tax_pp
+
+    @property
+    def tax_pp(self) -> float:
+        return next((x for x in (self.taxes_aud_pp, self.tax_guess) if x is not None), 600)
 
 
 GREEN_BANDS = ("urgent", "high", "normal")
@@ -111,6 +114,18 @@ class Journey:
     def minutes(self) -> float | None:
         p = self.plan()
         return p.minutes if p else None
+
+    @property
+    def doubts(self) -> list[str]:
+        """What in this price is not known yet, in words."""
+        guess = sum(leg.tax_pp for leg in self.legs if leg.taxes_aud_pp is None)
+        return ([f"A${guess:,.0f} of taxes is a guess"] if guess else []) + (
+            [] if self.plan() else ["flights not checked yet"])
+
+    def at_prices(self, typical: dict[str, float]) -> float:
+        """The same trip with other points prices (A$ per 1,000 by program); today's price where none is given."""
+        return self.total_pp - sum(leg.points_cost_pp - leg.points_pp / 1000 * typical.get(leg.program, leg.price_aud_per_1000)
+                                   for leg in self.legs)
 
     def describe(self) -> str:
         out = " + ".join(f"{leg.route} {leg.date} ({leg.program}, {leg.points_pp:,} pts)" for leg in self.legs)

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 import httpx
 
-from . import fares, ignav, itinerary, sales, scan, schedule, serpapi, verify
+from . import fares, ignav, itinerary, sales, scan, schedule, serpapi, store, verify
 from .cashfare import Fare, assess
 from .config import ROOT
 
@@ -63,13 +63,11 @@ set price_aud null and cabin as stated). Max 10 deals. If nothing relevant, {"de
 
 
 def _state(name: str, default):
-    p = STATE / f"{name}.json"
-    return json.loads(p.read_text()) if p.exists() else default
+    return store.read(STATE / f"{name}.json", default)
 
 
 def _set_state(name: str, value) -> None:
-    STATE.mkdir(exist_ok=True)
-    (STATE / f"{name}.json").write_text(json.dumps(value, indent=1, default=str))
+    store.write(STATE / f"{name}.json", value)
 
 
 def _observe(row: dict) -> None:

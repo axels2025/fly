@@ -1,5 +1,9 @@
 """Look and behaviour of the web app: one stylesheet and one script, no external files."""
 
+ICON = ('<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E'
+        '%3Crect width=%2232%22 height=%2232%22 rx=%227%22 fill=%22%230b62a8%22/%3E%3Cpath d=%22M6 20h9m4 0h7M6 13h5m4 0h11%22 '
+        'stroke=%22white%22 stroke-width=%224%22 stroke-linecap=%22round%22/%3E%3C/svg%3E">')
+
 CSS = """:root{color-scheme:light;--bg:#eef2f5;--card:#fff;--ink:#13212c;--ink2:#566673;--line:#d5dde3;--s1:#0b62a8;--on:#fff;
 --soft:#e3edf5;--good:#0a7440;--warn:#8d5b00;--bad:#b9322f;--wait:#dfe5ea;
 --h1:#1757ac;--h2:#2370cd;--h3:#519ced;--h4:#9dc8f7;--h5:#cce3fd;--h6:#edf2f6;--hi:#fff;--hk:#13212c}
@@ -43,6 +47,7 @@ input,select{font:inherit;min-height:40px;padding:7px 10px;border:1px solid var(
 .bar{display:flex;align-items:center;gap:2px;height:24px}.bar i{font-style:normal;overflow:hidden;text-align:center;flex-basis:0;min-width:0;white-space:nowrap}
 .fl{background:var(--s1);color:var(--on);height:20px;line-height:20px;border-radius:4px;font-size:12px}.wt{color:var(--ink2);font-size:11px;min-width:28px!important;border-bottom:2px dotted var(--ink2);height:13px;line-height:11px;margin-bottom:9px}
 details{margin-top:10px}.flights{margin:8px 0}.flights td,.flights th{padding:5px 8px}.flights th{color:var(--ink);font-weight:600;padding-top:12px}.wait td{color:var(--ink2);font-size:13px}
+.chips{list-style:none;display:flex;flex-wrap:wrap;gap:6px;padding:0;margin:10px 0 0}.chips li{margin:0;font-size:13px;color:var(--warn);border:1px solid currentColor;border-radius:6px;padding:1px 8px}
 .notes{font-size:14px;color:var(--ink2)}
 .grid td,.grid th{padding:0;border:0;text-align:center;font-size:12px}.grid{border-spacing:2px;border-collapse:separate;width:auto}
 .grid th{min-width:30px;font-variant-numeric:tabular-nums}.grid th[colspan]{text-align:left}.grid th:first-child{position:sticky;left:0;background:var(--card);text-align:left;padding-right:10px;font-size:14px;color:var(--ink);z-index:1}
@@ -59,7 +64,7 @@ details{margin-top:10px}.flights{margin:8px 0}.flights td,.flights th{padding:5p
 form.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;border-spacing:0;width:100%}label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--ink2)}
 form.inline{display:inline}.chk{flex-direction:row;align-items:center}.chk input{min-height:0}.wide{grid-column:1/-1}
 @media (max-width:860px){.fare{grid-template-columns:minmax(0,1fr);gap:14px}.price{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px}.price b{width:auto}.price .gap{margin:0}}
-@media (max-width:560px){main{padding:14px 12px 50px}h1{font-size:22px}section,.fare{padding:14px}.scale .t{left:0!important;transform:none}
+@media (max-width:560px){main{padding:14px 12px 50px}.nav{gap:6px 15px;font-size:14px}.nav span{display:none}.nav a:last-child{margin-left:auto}h1{font-size:22px}section,.fare{padding:14px}.filters{display:grid;grid-template-columns:1fr 1fr}.filters label:not(.chk){flex-direction:column;align-items:stretch;gap:3px}.filters .chk{grid-column:1/-1}.scale .t{left:0!important;transform:none}
 .dir{grid-template-columns:1fr auto 1fr}.dir .bar{grid-column:1/-1;grid-row:2}.dir .ends:nth-of-type(2){grid-column:3;grid-row:1;text-align:right}.dir .dur{grid-column:2;grid-row:1}
 .flights td:nth-child(4){display:none}}
 @media (prefers-reduced-motion:no-preference){.fare{transition:opacity .2s}}
@@ -79,11 +84,15 @@ $$('.tabs button').forEach((b,i,all)=>{b.onclick=()=>{history.replaceState(null,
 b.onkeydown=e=>{const d={ArrowRight:1,ArrowLeft:-1}[e.key];if(d)tab(all[(i+d+all.length)%all.length].dataset.tab,true)}});
 tab(location.hash.slice(1)||'fares');addEventListener('hashchange',()=>tab(location.hash.slice(1)));
 // fare filters
-const F={from:$('#f-from'),kind:$('#f-kind'),all:$('#more')};let every=false;
-function filter(){const v=F.kind.value;let n=0,shown=0;$$('.fare').forEach(f=>{const m=f.dataset.mark;
-const ok=(!F.from.value||f.dataset.from===F.from.value)&&(v==='hidden'?m==='hide':m!=='hide'&&(v==='saved'?m==='star':v==='best'?'best' in f.dataset:f.dataset.kind===v));
+const F={from:$('#f-from'),kind:$('#f-kind'),sort:$('#f-sort'),wide:$('#f-wide'),all:$('#more')};let every=false;
+function filter(){const v=F.kind.value;let n=0,shown=0;const s=F.sort.value,all=$$('.fare').sort((a,b)=>a.dataset[s]-b.dataset[s]);$('#none').before(...all);
+// Best per route among the trips the other filters allow
+const seen=new Set;all.slice().sort((a,b)=>a.dataset.pp-b.dataset.pp).forEach(f=>{const r=f.dataset.route;delete f.dataset.best;
+if(f.dataset.kind==='return'&&f.dataset.mark!=='hide'&&(!F.wide.checked||f.dataset.narrow==='0')&&!seen.has(r)){seen.add(r);f.dataset.best=''}});
+all.forEach(f=>{const m=f.dataset.mark;
+const ok=(!F.wide.checked||f.dataset.narrow==='0')&&(!F.from.value||f.dataset.from===F.from.value)&&(v==='hidden'?m==='hide':m!=='hide'&&(v==='saved'?m==='star':v==='best'?'best' in f.dataset:f.dataset.kind===v));
 if(ok)n++;f.hidden=!ok||(!every&&n>8);if(!f.hidden)shown++});F.all.hidden=n<=8||every;F.all.textContent='Show all '+n;$('#none').hidden=n>0}
-F.from.onchange=F.kind.onchange=()=>{every=false;filter()};F.all.onclick=()=>{every=true;filter()};filter();
+F.from.onchange=F.kind.onchange=F.sort.onchange=F.wide.onchange=()=>{every=false;filter()};F.all.onclick=()=>{every=true;filter()};filter();
 // actions
 async function post(url,data){const r=await fetch(url,{method:'POST',body:new URLSearchParams({...data,csrf:token})});
 if(!(r.headers.get('content-type')||'').includes('json'))throw new Error('Your session expired. Reload the page.');
@@ -99,6 +108,8 @@ if(b.dataset.do==='check')return check(key,b,say);
 try{const r=await post('/fares/mark',{key,mark:b.dataset.do});say.textContent=r.text;
 f.dataset.mark=b.dataset.do;if(b.dataset.do==='star'||b.getAttribute('aria-pressed')==='true'){const on=b.dataset.do==='star';b.dataset.do=on?'':'star';b.textContent=on?'★ Saved':'☆ Save';b.setAttribute('aria-pressed',on)}
 else{f.replaceChildren(el('p',{className:'muted',textContent:r.text+' '},el('a',{href:'/',textContent:'Refresh the list'})));}}catch(e){say.textContent=e.message}});
+// a page left open catches up when you come back to it
+const born=Date.now();document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-born>6e5)location.reload()});
 // day grid
 const G=$('#days'),to=$('#d-to'),picks=$('#picks');let chosen=null;
 const band=v=>{const t=D.target;return v<=t?1:v<=t+1000?2:v<=t+2000?3:v<=t+3000?4:v<=t+5000?5:6};

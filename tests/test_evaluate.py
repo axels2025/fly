@@ -67,3 +67,21 @@ def test_pair_trips_stay_rule_and_bargain_stretch():
     too_long = Journey("return", [Candidate("D", "MUC-MEL", "2027-10-25", 10000, 20, 200, 2, "")])     # 198 d
     ps = pair_trips([out], [ok, stretch_cheap, stretch_dear, too_long], 150, 180, 190, 2500)
     assert [(p.back.start, p.stay_days, p.bargain_stretch) for p in ps] == [("AMS", 187, True), ("FRA", 178, False)]
+
+
+def test_typical_sale_price_ignores_misreadings_and_old_sales():
+    import datetime as dt
+
+    from fly.agent import Agent
+    day = str(dt.date.today() - dt.timedelta(days=60))
+    sale = lambda *prices, when=day: [{"price_aud_per_1000": p, "valid_to": when} for p in prices]
+    post = {"base_price_aud_per_1000": 35.41, "promo_history": sale(23, 21, 22, 3168.34, None) + sale(9, 9, when="2020-01-01") + sale(1, when=None)}
+    assert Agent.sale_price(post) == 22
+    assert Agent.sale_price({**post, "promo_history": sale(23, 21)}) is None
+
+
+def test_trip_says_what_is_guessed_and_reprices_at_sale_prices():
+    from fly.evaluate import Candidate, Journey
+    j = Journey("outbound", [Candidate("P", "SYD-CDG", "2027-05-10", 90000, 35.0, None, 2, "QR")])
+    assert j.total_pp == 3750 and j.at_prices({"P": 20.0}) == 2400 and j.at_prices({}) == 3750
+    assert j.doubts == ["A$600 of taxes is a guess", "flights not checked yet"]

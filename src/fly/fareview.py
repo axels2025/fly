@@ -10,7 +10,6 @@ import json
 import re
 import threading
 from html import escape
-from urllib.parse import parse_qs, urlparse
 
 from . import fares, itinerary, scan
 
@@ -25,8 +24,27 @@ def _watcher(agent):
 
 def booking_classes(f: dict) -> list[str]:
     """Booking letters per flight when the seller's link states them, else []."""
-    codes = (parse_qs(urlparse(f.get("buy_url") or "").query).get("BookingCodes") or [""])[0].split(",")
-    return codes if len(codes) == len(f["segments"]) and all(re.fullmatch(r"[A-Z]", c) for c in codes) else []
+    codes = fares.link_codes(f.get("buy_url"), "BookingCodes", len(f["segments"]))
+    return codes if all(re.fullmatch(r"[A-Z]", c) for c in codes) else []
+
+
+def chips(cautions: list, narrow: float) -> list[str]:
+    """What to weigh against the price, short enough to read at a glance."""
+    out = [f"{round(narrow / 60)} h on 737-size jets"] if narrow else []
+    return [x[1][0].upper() + x[1][1:] for x in cautions if x[0] in (0, 1, 2, 5)] + out
+
+
+def feeders(v: dict) -> list[tuple[str, str]]:
+    """Links to look up your own flights between home and the departure airport."""
+    if not v["own"] or not v["trips"]:
+        return []
+    home, away = itinerary.HOME[0], v["from"]
+    q = lambda a, b, day: f"https://www.google.com/travel/flights?q=flights+from+{a}+to+{b}+on+{day}+one+way&curr=AUD"
+    out = [(f"{itinerary.city(home)} – {itinerary.city(away)}, {day(v['out'])}", q(home, away, v["out"]))]
+    if len(v["trips"]) == 2:
+        last = v["trips"][1].end["arr"][:10]
+        out.append((f"{itinerary.city(away)} – {itinerary.city(home)}, {day(last)}", q(away, home, last)))
+    return out
 
 
 def view(key: str, f: dict, rules: dict, mark: str = "") -> dict:
@@ -43,14 +61,18 @@ def view(key: str, f: dict, rules: dict, mark: str = "") -> dict:
     if f["back"] and len(trips) == 2:
         stay = (dt.date.fromisoformat(f["back"]) - dt.date.fromisoformat(trips[0].end["arr"][:10])).days
     o, d = f["route"].split("-")
+    cautions = [x for plan in trips for x in sorted(itinerary.issues(plan, rules)) if x[0] != 3]  # hours are shown anyway
+    narrow = sum(fl.get("min") or 0 for plan in trips for fl in plan.flights if itinerary.recliner_risk(fl, rules))
     link = f.get("buy_url") or f.get("source") or ""
+    proven = fares.proven(f)
     return {
         "key": key, "from": o, "to": d, "home_from": f.get("jaw") or d, "out": f["out"], "back": f["back"],
         "pp": f["landed_pp"], "total": f["total"], "extra": round(f["landed_pp"] - f["total"] / 2),
         "airlines": f["airlines"], "seller": f.get("seller"), "link": link if link.startswith("https://") else "",
         "google": f["source"] if f["source"].startswith("https://") else "", "checked": f["last_checked"],
-        "confirmed": bool(f.get("google_at")), "trips": trips, "stay": stay, "own": itinerary.own_flight(o),
+        "confirmed": proven, "trips": trips, "stay": stay, "own": itinerary.own_flight(o),
         "history": f.get("history") or [], "low": f.get("low_pp"), "mark": mark,
+        "narrow": narrow, "chips": ([] if proven else ["Business not confirmed"]) + chips(cautions, narrow), "minutes": sum(p.minutes or 0 for p in trips),
     }
 
 
@@ -228,12 +250,14 @@ def notes(v: dict) -> list[str]:
     for name, plan in zip(("Out", "Home"), v["trips"], strict=False):
         out += [f"{name}: {w}" for w in plan.warnings]
     if not v["confirmed"]:
-        classes = "The booking letters are below. " if any(f.get("class") for p in v["trips"] for f in p.flights) else ""
-        out.append(f"{classes}Confirm business on every flight before paying")
+        out.append("The seller's link does not show the cabin of each flight. Some fares on these routes have economy "
+                   "between Australia and Asia. Check that every flight says business before paying")
+    else:
+        out.append("The cabin or booking letter of every long flight says business. Check it once more at checkout")
     return out
 
 
-def card(v: dict, target: float, lead=False, best=False) -> str:
+def card(v: dict, target: float, lead=False) -> str:
     title = f'{escape(itinerary.city(v["from"]))} – {escape(itinerary.city(v["to"]))}'
     if v["home_from"] != v["to"]:
         title += f', home from {escape(itinerary.city(v["home_from"]))}'
@@ -246,13 +270,17 @@ def card(v: dict, target: float, lead=False, best=False) -> str:
     compare = (f' <a class="small" href="{escape(v["google"], quote=True)}" target="_blank" rel="noopener noreferrer">Compare on Google Flights</a>'
                if v["seller"] and v["google"] else "")
     items = "".join(f"<li>{escape(n)}</li>" for n in notes(v))
+    chip = "".join(f"<li>{escape(c)}</li>" for c in v["chips"])
+    chip = f'<ul class="chips" aria-label="Things to weigh">{chip}</ul>' if chip else ""
+    own = " · ".join(f'<a href="{escape(u, quote=True)}" target="_blank" rel="noopener noreferrer">{escape(n)}</a>' for n, u in feeders(v))
+    own = f'<p class="small">Look up your own flights: {own}</p>' if own else ""
     hist = ", ".join(f"{day(d)} {money(p)}" for d, p in v["history"][-6:])
     hist = f'<p class="small muted">Price seen: {hist}</p>' if len(v["history"]) > 1 else ""
-    return f"""<article class="fare{" lead" if lead else ""}" data-key="{v["key"]}" data-from="{v["from"]}" data-kind="{"return" if v["back"] else "oneway"}" data-mark="{v["mark"]}"{" data-best" if best else ""}>
+    return f"""<article class="fare{" lead" if lead else ""}" data-key="{v["key"]}" data-from="{v["from"]}" data-route="{v["key"][:7]}{v["home_from"]}" data-kind="{"return" if v["back"] else "oneway"}" data-mark="{v["mark"]}" data-pp="{v["pp"]:.0f}" data-min="{v["minutes"]:.0f}" data-narrow="{v["narrow"]:.0f}">
 <div class="price"><b>{money(v["pp"])}</b><span>per person</span><span class="gap">{verdict}</span>{movement(v)}</div>
 <div class="trip"><h3>{title}</h3><p class="when">{when}{stay} · {escape(", ".join(v["airlines"][:3]))}</p>
-{"".join(strip(p) for p in v["trips"])}
-<details><summary>Flights and things to check</summary>{flights_table(v)}<ul class="notes">{items}</ul>{hist}{compare}</details></div>
+{"".join(strip(p) for p in v["trips"])}{chip}
+<details><summary>Flights and things to check</summary>{flights_table(v)}<ul class="notes">{items}</ul>{own}{hist}{compare}</details></div>
 <div class="do">{buy}<div class="row">{buttons(v)}</div><p class="small muted">{money(v["total"])} for two · checked {ago(v["checked"])}</p><p class="say small" role="status"></p></div>
 </article>"""
 

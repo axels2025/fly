@@ -25,11 +25,14 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import frontmatter
 
 from . import dashboard, fareview, people, secrets, settings_edit, watches
-from .appstyle import CSS
+from .appstyle import CSS, ICON
 from .config import ROOT, load_settings
 from .vault import Vault, slug
 
 SESSION_HOURS = 24 * 30
+CSP = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'; "
+       "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+MAX_TRIES, LOCK_SECONDS = 8, 300  # wrong passcodes per device before a pause
 CABIN_LABEL = {"economy": "Economy", "premium": "Premium economy", "business": "Business", "first": "First"}
 
 
@@ -71,6 +74,21 @@ def _key() -> bytes:
     if not secrets.has("web", "session_key"):
         secrets.set("web", "session_key", pysecrets.token_hex(32))
     return bytes.fromhex(secrets.get("web", "session_key"))
+
+
+class Attempts:
+    """Counts wrong passcodes per device, so nobody on the network can try them all."""
+
+    def __init__(self):
+        self.bad: dict[str, list[float]] = {}
+
+    def blocked(self, ip: str, now: float | None = None) -> bool:
+        now = now or time.time()
+        self.bad[ip] = [t for t in self.bad.get(ip, []) if now - t < LOCK_SECONDS]
+        return len(self.bad[ip]) >= MAX_TRIES
+
+    def wrong(self, ip: str, now: float | None = None) -> None:
+        self.bad.setdefault(ip, []).append(now or time.time())
 
 
 class AccessVerifier:
@@ -125,6 +143,7 @@ class App:
         self.access = AccessVerifier(web.get("team_domain"), web.get("access_aud"))
         self.key = _key()
         self.lock = threading.Lock()
+        self.attempts = Attempts()
 
     def folks(self) -> dict[str, people.Person]:
         return people.load(self.v)
@@ -137,14 +156,14 @@ def navigation(who: people.Person | None, title: str) -> str:
     links = links if who.admin else [("/watches", "Searches")]
     here = lambda t: ' aria-current="page"' if t == title else ""
     return ('<nav class="nav">' + "".join(f'<a href="{u}"{here(t)}>{t}</a>' for u, t in links)
-            + f'<span class="muted">{escape(who.name)}</span></nav>')
+            + f'<span class="muted">{escape(who.name)}</span><a href="/logout">Sign out</a></nav>')
 
 
 def page(title: str, body: str, who: people.Person | None, token: str = "", flash: str = "") -> str:
     nav = navigation(who, title)
     fl = f'<p class="flash">{escape(flash)}</p>' if flash else ""
     return (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
-            f'<meta name="viewport" content="width=device-width, initial-scale=1"><title>fly · {escape(title)}</title>'
+            f'<meta name="viewport" content="width=device-width, initial-scale=1"><title>fly · {escape(title)}</title>{ICON}'
             f"<style>{CSS}</style></head><body><main>{nav}{fl}{body}</main></body></html>")
 
 
@@ -390,6 +409,9 @@ def make_handler(app: App, via_tunnel: bool):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", CSP)
             self.end_headers()
             self.wfile.write(data)
 
@@ -417,6 +439,9 @@ def make_handler(app: App, via_tunnel: bool):
                 return self.send(page("Sign in", f"""<section><h2>Sign in</h2><form method="post" action="/login" class="grid">
 <label>Name<select name="name">{names}</select></label><label>Household passcode<input type="password" name="code" required></label>
 <div class="wide"><button>Sign in</button></div></form></section>""", None))
+            if u.path == "/logout":  # SameSite=Strict: another site can't trigger this with your session
+                return self.redirect("/cdn-cgi/access/logout" if via_tunnel else "/login",
+                                     "fly=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
             if not who:
                 if via_tunnel:
                     return self.send(page("Not set up", "<section><h2>Not set up for you yet</h2><p>Ask the person who runs fly to add "
@@ -447,12 +472,16 @@ def make_handler(app: App, via_tunnel: bool):
             u = urlparse(self.path)
             f = self.form()
             if u.path == "/login" and not via_tunnel:
-                name, code = (f.get("name") or [""])[0], (f.get("code") or [""])[0]
+                name, code, ip = (f.get("name") or [""])[0], (f.get("code") or [""])[0], self.client_address[0]
                 time.sleep(0.5)  # slow down guessing
+                if app.attempts.blocked(ip):
+                    return self.send(page("Sign in", "<section><p>Too many wrong passcodes. Wait 5 minutes, then "
+                                          "<a href='/login'>try again</a>.</p></section>", None), 429)
                 if name in app.folks() and check_passcode(code, secrets.get("web", "passcode", required=False)):
                     return self.redirect("/" if app.folks()[name].admin else "/watches",
                                          f"fly={sign(name, app.key)}; HttpOnly; SameSite=Strict; Path=/; "
                                          f"Max-Age={SESSION_HOURS * 3600}")
+                app.attempts.wrong(ip)
                 return self.send(page("Sign in", "<section><p>Wrong name or passcode.</p><p><a href='/login'>Try again</a>"
                                       "</p></section>", None), 401)
             who = self.who()

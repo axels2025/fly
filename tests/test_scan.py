@@ -97,7 +97,7 @@ def test_scan_skips_bad_waits_and_stays_inside_caps(watcher, monkeypatch):
     def sold(legs):
         return [[{**s, "flight": "BB2"} for s in leg] for leg in legs]
 
-    def seller(ident, n, cfg, run_id):
+    def seller(ident, n, cfg, run_id, cabin):
         ignav._count(run_id)
         assert ident != "wait"  # never pay for a look at a trip that breaks the rules
         return {"price": 9800, "name": "Agency", "url": "https://buy"} if ident == "real" else None

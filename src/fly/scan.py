@@ -17,7 +17,7 @@ EUROPE = ["FRA", "AMS", "CDG", "MUC", "BER", "DUS", "MAD", "BUD", "IST", "LHR", 
           "FCO", "BCN", "ZRH", "PRG", "WAW", "BRU", "CPH", "ATH", "ARN", "HEL", "LIS", "DUB"]
 AUSTRALIA = ["SYD", "PER", "BNE", "ADL"]
 RESCAN_DAYS, RECHECK_DAYS, KEEP_DAYS = 7, 3, 14
-SAVED_DAYS = 1  # trips saved in the app are looked at daily
+SAVED_DAYS = 1  # trips saved in the app are looked at daily, and so are fares under the target
 MISS = 1.6  # a date with no trip that fits counts as this much dearer than listed
 
 
@@ -110,32 +110,36 @@ def neighbours(book, grid, checked, prefs, rules, now, hidden=(), top=3):
     """Date pairs next to the best real fares, nearest first, that nobody has looked at this week.
 
     A low fare depends on cheap seats on the long flights. If they were there once, they are often there with
-    another return date, or to another gateway on the same days."""
+    another return date, to another gateway, or with a feeder flight from another Australian city."""
     old = (now - dt.timedelta(days=RESCAN_DAYS)).isoformat()
     free = [p for p in ("FRA", "AMS", "CDG") if p in prefs["positioning"]]
+    home, *cities = [c for c in ("MEL", *AUSTRALIA) if c in prefs["positioning"]] or [None]
     lists = []
     for f in [f for f in fares.ranked(book, prefs, rules, hidden=hidden) if not f["jaw"]][:top]:
         o, d = f["route"].split("-")
         out, back = dt.date.fromisoformat(f["out"]), dt.date.fromisoformat(f["back"])
         arrive = dt.date.fromisoformat(itinerary.directions(f["segments"])[0][-1]["arr"][:10])
-        near = [(p, 0, 0) for p in free if p != d]
+        near = [(home, d, 0, 0)] + [(o, p, 0, 0) for p in free if p != d]
         for n in (1, 2, 3, 4, 5, 7):
-            near += [(d, 0, n), (d, 0, -n)] + ([(d, n, 0), (d, -n, 0)] if n <= 3 else [])
+            near += [(o, d, 0, n), (o, d, 0, -n)] + ([(o, d, n, 0), (o, d, -n, 0)] if n <= 3 else [])
+            near += [(c, d, 0, 0) for c in cities[n - 1:n]]
         mine = []
-        for p, a, b in near:
-            go, home = out + dt.timedelta(days=a), back + dt.timedelta(days=b)
-            stay = (home - arrive).days - a
-            k = fares.key(f"{o}-{p}", str(go), str(home))
+        for c, p, a, b in near:
+            if not c or (c, p, a, b) == (o, d, 0, 0):
+                continue
+            go, ret = out + dt.timedelta(days=a), back + dt.timedelta(days=b)
+            stay = (ret - arrive).days - a
+            k = fares.key(f"{c}-{p}", str(go), str(ret))
             if (
                 go > now.date()
                 and prefs["out_window"][0] <= str(go) <= prefs["out_window"][1]
-                and prefs["back_window"][0] <= str(home) <= prefs["back_window"][1]
+                and prefs["back_window"][0] <= str(ret) <= prefs["back_window"][1]
                 and prefs["min_stay"] <= stay <= prefs["max_stay"]
                 and k not in hidden
                 and checked.get(k, {}).get("at", "") < old
                 and book.get(k, {}).get("last_checked", "") < old
             ):
-                mine.append((k, f"{o}-{p}", str(go), str(home), grid.get(k, {}).get("price")))
+                mine.append((k, f"{c}-{p}", str(go), str(ret), grid.get(k, {}).get("price")))
         lists.append(mine)
     out = [x for group in itertools.zip_longest(*lists) for x in group if x]
     return list(dict.fromkeys(out))
@@ -179,10 +183,10 @@ def open_fare(w, cfg, book, route, out, back, now):
         if looks == 3 or ignav.left(cfg, w.run_id) <= 0:
             break
         looks += 1
-        sale = ignav.seller(it["id"], 2, cfg, w.run_id)
+        sale = ignav.seller(it["id"], 2, cfg, w.run_id, lambda url, segs=segs: fares.cabin(segs, url))
         if not sale:
             unsold.append(codes)
-            why = "nobody selling the listed price"
+            why = "nobody selling it in business at the listed price"
         elif not best or sale["price"] < best[0]["price"]:
             best = (sale, segs)
     if not best:
@@ -217,6 +221,7 @@ def check_one(w, state, save, key, now=None):
         pp = book[key]["landed_pp"]
         change = "" if before is None or before == pp else f", {'down' if pp < before else 'up'} from A${before:,.0f}"
         note = f"A${pp:,.0f} per person{change}, sold by {fare['seller']}."
+        note += "" if fares.proven(book[key]) else " Business is not confirmed on every flight."
     else:
         if key in book:
             book[key]["gone"] = stamp
@@ -281,7 +286,9 @@ def run(w, state, save, now=None):
         old = (now - dt.timedelta(days=RECHECK_DAYS)).isoformat()
         daily = (now - dt.timedelta(days=SAVED_DAYS)).isoformat()
         good = [f for f in fares.ranked(book, prefs, w.r, hidden=hidden) if not f["jaw"]]
-        again = [f for f in good if fares.key(f["route"], f["out"], f["back"]) in saved and f["last_checked"] < daily]
+        target = float(w.r.get("green_return_max_aud_pp") or 0)
+        again = [f for f in good if f["last_checked"] < daily
+                 and (f["landed_pp"] <= target or fares.key(f["route"], f["out"], f["back"]) in saved)]
         again = sorted(again, key=lambda f: f["last_checked"]) + [f for f in good[:3] if f["last_checked"] < old]
         jobs = [(fares.key(f["route"], f["out"], f["back"]), f["route"], f["out"], f["back"], f["total"]) for f in again[:1]]
         last = max(checked.values(), key=lambda c: c["at"], default={})
@@ -309,6 +316,9 @@ def run(w, state, save, now=None):
             checked[k] = {"price": price, "at": stamp, "fits": bool(fare), "fare": fare and fare["total"], "why": why, "how": how}
     except ignav.IgnavLimit as exc:
         w.log.append(str(exc))
+    # A traveller may have checked a trip in the app meanwhile. The newer look wins.
+    book |= {k: f for k, f in state("best_fares", {}).items() if f["last_checked"] > book.get(k, {}).get("last_checked", stamp)}
+    checked |= {k: c for k, c in state("scan_checked", {}).items() if c["at"] > checked.get(k, {}).get("at", stamp)}
     save("scan_log", log)
     save("scan_grid", grid)
     save("scan_checked", {k: c for k, c in checked.items() if c["at"] > keep})

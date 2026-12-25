@@ -3,6 +3,25 @@ type: docs
 ---
 # Changelog
 
+## 2026-12-26 · Business only counts with proof, and honest points prices
+
+- **Business class needs evidence for every long flight:** the cabin Google Flights states, or the booking letters in the seller's link. Everything else is marked "business not confirmed" in the app, on Telegram and in the notes. Oman Air sells cheaper fares with economy between Australia and Asia, so a search for business is not proof.
+- Fares known to include economy on a long flight are dropped. When two sellers ask nearly the same price, fly picks the one that shows the cabins.
+- **Alerts:** a confirmed fare under the target comes first (🟢). An unconfirmed one is still sent, but as 🟡 with "business not confirmed". You get a new message if it is confirmed later.
+- **Points trips** whose last seen flights break your stop rules are left out until a new look shows better ones.
+- Points trips now show today's price and the price in a typical sale (the middle of the last two years' sales), and say when taxes are a guess or the flights haven't been checked.
+
+## 2026-12-26 · Final polish: home city first, alerts you can decide on, safer sign-in
+
+- **Other Australian cities.** When a date pair turns out cheap, fly now tries it from Melbourne first, then Sydney, Brisbane and Adelaide. The top of the app also says what leaving from Melbourne itself costs.
+- **Under-target alerts** now include the price for two, the dates, the seller and what to check. If a fare fly alerted you about is no longer sold or climbs back above the target, you get one follow-up. Fares under the target are rechecked daily.
+- **Trips** shows the main drawbacks on each card, such as a 50-minute change or long flights on 737-size jets. You can sort by travel time, or show only trips with wide-body jets on long flights.
+- **Your own flights:** each trip from another city links to flights between Melbourne and that city on the right days.
+- **Status** says roughly how long the search allowance lasts.
+- **Pages that refuse automated visits** or no longer exist rest for two weeks after three failed tries, so other pages get checked sooner.
+- **If fly stops searching** for 9 hours, the Telegram bot tells you once, and again when it is back.
+- **Sign-in:** eight wrong passcodes pause that device for five minutes. There is a sign-out link.
+
 ## 2026-12-26 · New app, smarter fare search, save and hide trips
 
 **The app**

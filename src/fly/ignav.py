@@ -7,11 +7,10 @@ costs money, so only the human can raise the cap (config [ignav]). Every call is
 from __future__ import annotations
 
 import datetime as dt
-import json
 
 import httpx
 
-from . import secrets
+from . import secrets, store
 from .config import ROOT
 
 BASE = "https://ignav.com/api/fares/"
@@ -35,8 +34,7 @@ def available(settings) -> bool:
 
 
 def usage() -> dict:
-    p = STATE / "ignav_usage.json"
-    u = json.loads(p.read_text()) if p.exists() else {}
+    u = store.read(STATE / "ignav_usage.json", {})
     return {"total": 0, "days": {}, "manual": {}, "runs": {}, **u}
 
 
@@ -58,8 +56,7 @@ def _count(run_id: str) -> None:
     days = u["manual" if run_id.startswith(MANUAL) else "days"]
     days[day] = days.get(day, 0) + 1
     u["runs"] = {**dict(list(u["runs"].items())[-50:]), run_id: u["runs"].get(run_id, 0) + 1}
-    STATE.mkdir(exist_ok=True)
-    (STATE / "ignav_usage.json").write_text(json.dumps(u, indent=1))
+    store.write(STATE / "ignav_usage.json", u)
 
 
 def _post(path: str, body: dict, cfg: dict, run_id: str) -> dict:
@@ -152,8 +149,11 @@ def itineraries(legs: list[tuple[str, str, str]], cfg: dict, run_id: str) -> lis
     return sorted(out, key=lambda x: x["price"])
 
 
-def seller(ignav_id: str, n_legs: int, cfg: dict, run_id: str) -> dict | None:
-    """Who sells this exact trip as one booking, and for how much. None = nobody does, so the price isn't real."""
+def seller(ignav_id: str, n_legs: int, cfg: dict, run_id: str, cabin=None) -> dict | None:
+    """Who sells this exact trip as one booking, and for how much. None = nobody does, so the price isn't real.
+
+    cabin(url) judges a link: links known to be partly economy are skipped, and at the same price (within 1%) a link
+    that shows business on every flight wins."""
     try:
         data = _post("booking-links", {"ignav_id": ignav_id}, cfg, run_id)
     except IgnavLimit:
@@ -170,4 +170,9 @@ def seller(ignav_id: str, n_legs: int, cfg: dict, run_id: str) -> dict | None:
             price = _aud(link.get("price"))
             if price and link.get("url"):
                 found.append({"price": price, "name": link.get("provider_name") or "?", "url": link["url"]})
-    return min(found, key=lambda x: x["price"], default=None)
+    if cabin:
+        found = [{**x, "cabin": cabin(x["url"])} for x in found]
+        found = [x for x in found if x["cabin"] != "mixed"]
+    low = min((x["price"] for x in found), default=0)
+    close = [x for x in found if x["price"] <= 1.01 * low]
+    return min(close, key=lambda x: (x.get("cabin") != "business", x["price"]), default=None)

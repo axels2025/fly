@@ -33,6 +33,7 @@ from . import (
     sameflight,
     seatsaero,
     secrets,
+    store,
     watches,
     web,
 )
@@ -97,13 +98,11 @@ def _save(path: Path, post: frontmatter.Post) -> None:
 
 
 def _state(name: str, default):
-    p = STATE / f"{name}.json"
-    return json.loads(p.read_text()) if p.exists() else default
+    return store.read(STATE / f"{name}.json", default)
 
 
 def _set_state(name: str, value) -> None:
-    STATE.mkdir(exist_ok=True)
-    (STATE / f"{name}.json").write_text(json.dumps(value, indent=1, default=str))
+    store.write(STATE / f"{name}.json", value)
 
 
 def _day(d: str) -> str:
@@ -225,10 +224,30 @@ class Agent:
         base = post.get("base_price_aud_per_1000")
         return float(base) if base else None
 
+    @staticmethod
+    def sale_price(post) -> float | None:
+        """Typical sale price: the median of the last two years' sales, or today's price if that is lower.
+
+        Prices above normal or under a quarter of it are misreadings (e.g. cents taken for dollars)."""
+        base, since = post.get("base_price_aud_per_1000"), str(dt.date.today() - dt.timedelta(days=730))
+        seen = sorted(float(h["price_aud_per_1000"]) for h in post.get("promo_history") or []
+                      if base and h.get("price_aud_per_1000") and str(h.get("valid_to") or "") >= since
+                      and str(h["valid_to"])[:1] == "2" and 0.25 * base <= h["price_aud_per_1000"] < base)
+        return seen[len(seen) // 2] if len(seen) >= 3 else None
+
+    def sale_prices(self) -> dict[str, float]:
+        """Program → typical sale price, only where it beats today's price."""
+        out = {}
+        for t, (_, post) in self.programs().items():
+            sale, now = self.sale_price(post), Agent.price_aud_per_1000(self, post)
+            if sale and now and sale < now:
+                out[t] = sale
+        return out
+
     def source_schedule(self):
         """Keep unsupported sources visible without scheduling impossible checks."""
         due, manual = [], {}
-        attempts = _state("source_attempts", {})
+        attempts, failures = _state("source_attempts", {}), _state("source_failures", {})
         now = _now()
         for title, (_, post) in self.sources().items():
             url = post.get("feed") or post.get("url")
@@ -239,6 +258,8 @@ class Agent:
                     manual[title] = "login required"
                 elif not url:
                     manual[title] = "missing URL or feed"
+                elif (bad := failures.get(title, {})).get("n", 0) >= 3 and bad["at"] > (now - dt.timedelta(days=14)).isoformat():
+                    manual[title] = f"{bad['why']}, next try in up to two weeks"
                 if title in manual:
                     continue
             hours = post.get("cadence_hours") or 24
@@ -254,13 +275,28 @@ class Agent:
     def overdue_sources(self) -> list[str]:
         return self.source_schedule()[0]
 
+    def _check_or_count(self, title: str) -> str:
+        """Pages that refuse automated visits or are gone get a rest after three tries, so others get their turn."""
+        failures = _state("source_failures", {})
+        try:
+            res = self.check_source(title)
+        except ValueError as exc:
+            if m := re.search(r"HTTP (401|403|404|410)", str(exc)):
+                why = "the page no longer exists" if m[1] in ("404", "410") else "the site refuses automated visits"
+                failures[title] = {"n": failures.get(title, {}).get("n", 0) + 1, "why": why, "at": _now().isoformat()}
+                _set_state("source_failures", failures)
+            raise
+        if failures.pop(title, None):
+            _set_state("source_failures", failures)
+        return res
+
     def check_due_pages(self):
         attempts = _state("source_attempts", {})
         pages = [t for t in self.overdue_sources() if t != "Seats.aero award search"]
         for title in pages[:6]:
             attempts[title] = _now().isoformat(timespec="seconds")
             _set_state("source_attempts", attempts)
-            self._safe(lambda t=title: self.check_source(t), title)
+            self._safe(lambda t=title: self._check_or_count(t), title)
         return f"Source rotation attempted {len(pages[:6])} pages"
 
     def context(self) -> str:
@@ -647,7 +683,10 @@ If nothing relevant, return {"offers":[]}."""
         cands, unpriced = self._candidates(rows)
         journeys = self.scored_journeys(cands)
         pairs = self.round_trips(journeys)
+        sales = self.sale_prices()
         _set_state("round_trip_best", [{"total": p.total_pp, "stay": p.stay_days, "stretch": p.bargain_stretch,
+                                        "sale": round(p.out.at_prices(sales) + p.back.at_prices(sales), 2),
+                                        "doubts": [f"{n}: {x}" for n, j in (("Out", p.out), ("Home", p.back)) for x in j.doubts],
                                         "out": p.out.describe(), "back": p.back.describe()} for p in pairs[:3]])
         self._write_award_note(rows, journeys, unpriced, pairs)
         self._mark_source_checked("Seats.aero award search")
@@ -718,6 +757,9 @@ If nothing relevant, return {"offers":[]}."""
                 # Taxes and flights belong to one sighting of the seats: valid until seats.aero updates it.
                 active = det.get("updated") == leg.updated and (det.get("options") or recent(det.get("at"), 24, now))
                 if not active:
+                    # Flights from an earlier look that broke the rules count until a new look shows better ones.
+                    before = [itinerary.stop_problem(o["flights"], self.stop_rules()) for o in det.get("options", [])]
+                    leg.blocked = f"{before[0]} (earlier look)" if before and all(before) else ""
                     if i >= top_n or getattr(self, "detail_calls", 0) >= 80:
                         continue
                     source_time = _parse_dt(leg.updated)
@@ -732,6 +774,7 @@ If nothing relevant, return {"offers":[]}."""
                         data = seatsaero.trips(leg.award_id)
                     except Exception:  # noqa: BLE001, S112 - do not reuse a stale detail
                         continue
+                    leg.blocked = ""
                     det = {"at": now.isoformat(timespec="seconds"), "updated": leg.updated, "options": []}
                     for trip in data.get("data", []):
                         if (
@@ -850,13 +893,16 @@ If nothing relevant, return {"offers":[]}."""
                      + "\n\nCash details: [[Cash Fares Latest]].")
         r = self.rules()
         parts.append(f"\n## Wider-window estimates · {r.get('min_stay_days',150)}–{r.get('max_stay_days',180)} days\n")
-        parts.append("| total A$ pp | days in Europe | outbound | return |\n|---|---|---|---|")
+        parts.append("| total A$ pp | in a typical points sale | days in Europe | outbound | return | not known yet |\n|---|---|---|---|---|---|")
+        sales = self.sale_prices()
         for p in pairs or []:
             flag = " ⚠️ stretch (bargain)" if p.bargain_stretch else ""
-            parts.append(f"| {p.total_pp:,.0f} | {p.stay_days}{flag} | A${p.out.total_pp:,.0f}: {p.out.describe()} | "
-                         f"A${p.back.total_pp:,.0f}: {p.back.describe()} |")
+            doubts = "; ".join(dict.fromkeys(p.out.doubts + p.back.doubts)) or "—"
+            sale = p.out.at_prices(sales) + p.back.at_prices(sales)
+            parts.append(f"| {p.total_pp:,.0f} | {sale:,.0f} | {p.stay_days}{flag} | A${p.out.total_pp:,.0f}: {p.out.describe()} | "
+                         f"A${p.back.total_pp:,.0f}: {p.back.describe()} | {doubts} |")
         if not pairs:
-            parts.append("| — | | none yet | |")
+            parts.append("| — | | | none yet | | |")
         for direction in ("outbound", "return"):
             js = [j for j in journeys if j.direction == direction][:25]
             parts.append(f"\n## {direction.title()} — cheapest complete journeys\n")
@@ -1218,7 +1264,7 @@ If nothing relevant, return {"offers":[]}."""
         lines += ["## Current trip watch", *watch, "See [[Trip comparison]] for current complete prices."]
         from . import fares
         book = CashWatcher(self).best_fares()[:3]
-        real = [f"💵 {fares.describe(f)}" for f in book] or ["No real cash fare fits the dates and stops yet."]
+        real = [f"💵 {fares.describe(f)}" + ("" if fares.proven(f) else " · ⚠️ business not confirmed") for f in book] or ["No real cash fare fits the dates and stops yet."]
         lines += ["## Best real cash fares", *real]
         push = ["**Best real cash returns** (dated, one ticket):", *real, *watch[:4], ""] + push
         soon = []
@@ -1370,7 +1416,7 @@ Return {"close":[{"title":"<exact>","reason":"..."}],
 
     def best_case(self) -> str:
         """Cheapest full-business return in the trip windows at today's prices, and at every program's
-        best-ever sale price (a floor: sales never all coincide). Saved for the dashboard."""
+        typical and best-ever sale prices (sales rarely coincide). Saved for the dashboard."""
         rules = self.rules()
         goals = {("out" if g.get("outbound_window") else "back"): g for g in self.goals()}
         ow = [str(x)[:10] for x in goals["out"]["outbound_window"]]
@@ -1385,18 +1431,24 @@ Return {"close":[{"title":"<exact>","reason":"..."}],
 
         def pair():
             js = self.scored_journeys(per_route_limit=10)
-            pick = lambda dr, w: [(j.total_pp, str(j.depart_date)[:10], j.describe()) for j in js
+            pick = lambda dr, w: [(j.total_pp, str(j.arrive_date if dr == "outbound" else j.depart_date)[:10],
+                                   " · ".join([j.describe(), *j.doubts])) for j in js
                                   if j.direction == dr and w[0] <= str(j.depart_date)[:10] <= w[1]]
             return dashboard.best_return(pick("outbound", ow), pick("return", bw), lo, hi)
 
         now = pair()
-        self.price_aud_per_1000 = best_ever  # instance override, removed below
         try:
+            self.price_aud_per_1000 = best_ever  # instance override, removed below
             ever = pair()
+            sale = {post.get("seatsaero_source"): self.sale_price(post) for _, post in self.programs().values()}
+            self.price_aud_per_1000 = lambda post: min(
+                (x for x in (sale.get(post.get("seatsaero_source")), Agent.price_aud_per_1000(self, post)) if x), default=None)
+            typical = pair()
         finally:
             del self.price_aud_per_1000
-        _set_state("best_case", {"at": _now().isoformat(timespec="seconds"), "now": now, "best_ever": ever})
+        _set_state("best_case", {"at": _now().isoformat(timespec="seconds"), "now": now, "typical": typical, "best_ever": ever})
         return (f"best case: today A${now['total']:,.0f} pp" if now else "best case: no pair today") + (
+            f", typical sale A${typical['total']:,.0f} pp" if typical else "") + (
             f", best-ever sale prices A${ever['total']:,.0f} pp" if ever else "")
 
     # ------------------------------------------------------------ run

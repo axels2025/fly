@@ -1,9 +1,16 @@
 """Permanent list of real, dated fares fly has seen. Nothing here comes from an advert."""
 
 import datetime as dt
+import re
+from urllib.parse import parse_qs, urlparse
 
 from . import itinerary
-from .cashfare import in_window, stay_days
+from .cashfare import BUSINESS, in_window, stay_days
+
+LONG = 180  # minutes; economy is tolerated on shorter feeder flights only
+BUSINESS_CLASSES = set("JCDIZ")
+BUSINESS_AT = {"WY": {"P"}}  # letters that mean business at one airline and premium economy at others
+OTHER_CLASSES = set("YBMHKLQVSWNT")
 
 
 def key(route, out, back=None, jaw=None):
@@ -24,6 +31,40 @@ def landed(route, total, prefs, back=True, jaw=None):
     if back:
         ground += pos.get(o, 0) + pos.get(jaw or d, 0)
     return round(total / 2 + ground, 2)
+
+
+def link_codes(url, name, n):
+    """One code per flight from a seller's link (BookingCodes or FareBasisCodes), else []."""
+    codes = (parse_qs(urlparse(url or "").query).get(name) or [""])[0].split(",")
+    return codes if len(codes) == n and all(re.fullmatch(r"[A-Z0-9/]+", c) for c in codes) else []
+
+
+def cabin(segments, url=None):
+    """"business" with evidence for every long flight, "mixed" when one is known not to be, else "unknown".
+
+    Evidence is the cabin Google Flights states per flight, or the booking letters in the seller's link. A search for
+    business is no evidence: Oman Air sells fares with economy between Australia and Asia, marked MX in the fare code."""
+    letters = link_codes(url, "BookingCodes", len(segments))
+    stated = [str(s.get("cabin") or "").strip().lower() for s in segments]
+    if not all(stated) and any("MX" in c for c in link_codes(url, "FareBasisCodes", len(segments))):
+        return "mixed"
+    seen = []
+    for i, s in enumerate(segments):
+        air = str(s.get("flight") or "").split(" ")[0]
+        if stated[i]:
+            kind = "business" if stated[i] in BUSINESS else "mixed"
+        elif letters and letters[i] in BUSINESS_CLASSES | BUSINESS_AT.get(air, set()):
+            kind = "business"
+        else:
+            kind = "mixed" if letters and letters[i] in OTHER_CLASSES else "unknown"
+        if kind != "business" and s.get("minutes") and s["minutes"] <= LONG:
+            continue
+        seen.append(kind)
+    return "mixed" if "mixed" in seen else "unknown" if "unknown" in seen or not seen else "business"
+
+
+def proven(f):
+    return cabin(f["segments"], f.get("buy_url")) == "business"
 
 
 def problem(segments, prefs, back, rules=None):
@@ -102,6 +143,7 @@ def ranked(book, prefs, rules=None, returns=True, hidden=()):
         and (not returns or not in_window(f["out"], prefs["out_window"]))
         and (not returns or not in_window(f["back"], prefs["back_window"]))
         and not problem(f["segments"], prefs, f["back"], rules)
+        and cabin(f["segments"], f.get("buy_url")) != "mixed"
     ]
     # Airport costs may have changed since a fare was stored.
     fits = [{**f, "landed_pp": landed(f["route"], f["total"], prefs, bool(f["back"]), f.get("jaw"))} for f in fits]
@@ -122,7 +164,7 @@ def describe(f, dates=True):
 def sold_by(f):
     """Who sells it, with a link to that exact trip, and what is still unconfirmed."""
     out = f" · sold by [{f['seller']}]({f['buy_url']})" if f.get("seller") else ""
-    return out + ("" if f.get("google_at") else " · confirm business on every flight")
+    return out + ("" if proven(f) else " · ⚠️ business not confirmed on every flight")
 
 
 def prune(book, limit=300, keep=()):
