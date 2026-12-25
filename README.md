@@ -14,6 +14,7 @@ It runs on your own Mac. There is no hosted service: install it with your own ac
   - **award seats** from seats.aero, priced at what the points would cost you to buy *today*, including sale prices;
   - **cash fares** from Google Flights (through SerpApi);
   - getting on from the European airport, stop length, stay length and both travellers.
+- **An app for deciding.** Real fares as cards with flights and stops drawn to scale, a day-by-day price grid, *Check now*, and *Save*/*Hide* that steer later searches and messages. Telegram: `/trips`, `/check 1`, `/save 1`.
 - **Points sales.** Tracks every program's normal and sale price per 1,000 points, purchase limits and past sales. It sends one alert when a sale is unusually good, including the best trip that sale would buy.
 - **Best case.** Shows what the same seats would cost if every program were at its best-ever sale price: a realistic floor for your target.
 - **Searches for anyone ("watches").** Any route, one way or return, dates, stay length, cabin (economy, premium economy, business, first), number of travellers and a price limit. fly checks points every 2 days and cash fares within a monthly allowance, and messages the owner when a price at or below their limit is lower than before.
@@ -105,10 +106,10 @@ Personal overrides go in `config/settings.local.toml`, which is never committed.
 | Loop and planning | `agent.py` (run cycle, LLM planner, research, digest), `llm.py` (OpenAI or Ollama, one client) |
 | Data sources | `seatsaero.py` (award seats), `serpapi.py` (Google Flights, hard monthly/daily/run budget and cache), `web.py` (RSS and headless page text), `sales.py` (sale posts as leads only), `fx.py` (currency) |
 | Deterministic maths | `evaluate.py` (journeys, bands), `market.py` (combining tickets), `funding.py` (points needed vs. purchase limits), `cashfare.py`, `sameflight.py`, `verify.py`, `itinerary.py`, `promos.py` (sales), `watches.py` (flexible searches) |
-| Main trip cash search | `scan.py` and `ignav.py` (date scans, sellers), `fares.py` (best real fares), `cash.py` (sale discovery, calendar sweeps, verification), `schedule.py` (search rotation), `board.py` (whole-trip comparison) |
+| Main trip cash search | `scan.py` and `ignav.py` (date scans, sellers), `fares.py` (best real fares, price history, saved and hidden trips), `cash.py` (sale discovery, calendar sweeps, verification), `schedule.py` (search rotation), `board.py` (whole-trip comparison) |
 | Memory | `vault.py` (Obsidian notes with YAML frontmatter; schema in `vault-template/Home.md`), `state/` (JSON caches and history, not in git) |
 | People and messages | `people.py` (profiles, invite links, per-person delivery), `notify.py` (Telegram, ntfy, Pushover, email), `telegram_bot.py` (chat commands) |
-| Web | `dashboard.py` (static page from saved data), `webapp.py` (pages, passcode sessions, Cloudflare Access JWT check), `settings_edit.py` (edits notes in place, keeps comments, logs to Changelog) |
+| Web | `dashboard.py` (main page from saved data), `fareview.py` (trip cards, day grid, Check now), `appstyle.py` (style and script), `webapp.py` (pages, passcode sessions, Cloudflare Access JWT check), `settings_edit.py` (edits notes in place, keeps comments, logs to Changelog) |
 | Settings and secrets | `config.py` (`config/settings.toml` + `settings.local.toml`), `secrets.py` (macOS Keychain, `fly.<scope>`) |
 
 **Design rules:**

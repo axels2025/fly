@@ -11,11 +11,14 @@ import re
 from html import escape
 from pathlib import Path
 
+from . import fareview, itinerary
+from .appstyle import CSS, JS
 from .config import ROOT
 
 STATE = ROOT / "state"
 OUT = STATE / "dashboard" / "index.html"
 AU = {"MEL", "SYD", "ADL", "PER", "BNE", "CBR", "OOL", "HBA", "CNS", "DRW", "AKL"}
+AU_ORDER = ["MEL", "AVV", "SYD", "PER", "BNE", "ADL", "CBR", "OOL", "AKL", "WLG", "CHC"]
 PTS = re.compile(r"\(([^,()]+(?:\([^)]*\))?), ([\d,]+) pts\)")
 
 
@@ -27,40 +30,12 @@ def _json(name, default):
         return default
 
 
-def _jsonl(name):
-    p = STATE / f"{name}.jsonl"
-    if not p.exists():
-        return []
-    out = []
-    for line in p.read_text().splitlines():
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return out
-
-
 def points_needed(out: str, back: str, pax: int = 2) -> dict[str, int]:
     """'(Program, 130,000 pts)' mentions in a trip description → points per program for everyone."""
     need: dict[str, int] = {}
     for prog, pts in PTS.findall(f"{out} {back}"):
         need[prog] = need.get(prog, 0) + int(pts.replace(",", "")) * pax
     return need
-
-
-def cash_trend(rows: list[dict], europe: set[str]) -> list[tuple[str, float, str]]:
-    """Cheapest cash business return pp Australia⇄Europe, per day observed: (day, A$ pp, route)."""
-    best: dict[str, tuple[float, str]] = {}
-    for r in rows:
-        if r.get("kind") == "calendar_rt" and r.get("total_aud") and r.get("route", "")[:3] in AU \
-                and r["route"][4:7] in europe:
-            pp, route = r["total_aud"] / (r.get("pax") or 2), r["route"]
-        else:
-            continue
-        day = str(r.get("observed_at", ""))[:10]
-        if day and (day not in best or pp < best[day][0]):
-            best[day] = (pp, route)
-    return [(d, *best[d]) for d in sorted(best)]
 
 
 def best_return(outs, backs, min_stay: int, max_stay: int, top: int = 200):
@@ -74,14 +49,13 @@ def best_return(outs, backs, min_stay: int, max_stay: int, top: int = 200):
     return best
 
 
-def _fares(agent) -> list[dict]:
-    from . import fares
-    from .cash import CashWatcher
-    prefs = CashWatcher(agent).prefs()
-    if not (prefs["out_window"] and prefs["back_window"]):
-        return []
-    return [{"text": fares.describe(f), "url": f.get("buy_url") or f["source"], "seller": f.get("seller") or "", "checked": f["last_checked"][:10], "by": f["by"],
-             "google": bool(f.get("google_at"))} for f in fares.ranked(_json("best_fares", {}), prefs, agent.rules())[:8]]
+def _allowance(agent) -> list[tuple[str, int, int]]:
+    """(name, used, cap) of the two search services that have limits."""
+    from . import ignav
+    u, month = _json("serpapi_usage", {}), dt.date.today().strftime("%Y-%m")
+    plan = int(_json("serpapi_plan", {}).get("searches_per_month") or 250)
+    return [("Date scans and live checks (Ignav, one-off allowance)", ignav.usage()["total"], ignav.config(agent.s)["total_cap"]),
+            ("Google Flights searches this month", u.get("used", 0) if u.get("month") == month else 0, int(plan * 0.9))]
 
 
 def collect(agent) -> dict:
@@ -126,7 +100,8 @@ def collect(agent) -> dict:
         "trips": trips,
         "best_case": _json("best_case", {}),
         "watch": _json("trip_watch", {}).get("lines", []),
-        "fares": _fares(agent),
+        "fares": fareview.collect(agent),
+        "allowance": _allowance(agent),
         "needed": _json("price_needed", {}),
         "promos": agent.live_promos(),
         "promo_best": _json("promo_best", {}).get("best", {}),
@@ -142,7 +117,6 @@ def collect(agent) -> dict:
         "awards_total": len(awards),
         "awards_outside": outside,
         "windows": {k: [str(x)[:10] for x in v] if v else None for k, v in win.items()},
-        "trend": cash_trend(_jsonl("cash_fares"), set(rules.get("europe_airports") or {})),
         "todo": (agent.v.root / "To do.md").read_text() if (agent.v.root / "To do.md").exists() else "",
     }
 
@@ -181,40 +155,6 @@ def _ago(iso: str | None) -> str:
     return f"{mins} min ago" if mins < 90 else f"{mins // 60} h ago" if mins < 2880 else f"{mins // 1440} days ago"
 
 
-def _chart(trend, target) -> str:
-    if len(trend) < 2:
-        return '<p class="muted">Not enough history yet for a trend.</p>'
-    w, h, pl, pr, pt, pb = 720, 220, 56, 16, 16, 28
-    ys = [p for _, p, _ in trend] + [target]
-    lo, hi = min(ys) * 0.9, max(ys) * 1.05
-    x = lambda i: pl + i * (w - pl - pr) / (len(trend) - 1)
-    y = lambda v: pt + (hi - v) * (h - pt - pb) / (hi - lo)
-    ticks = [lo + (hi - lo) * k / 4 for k in range(5)]
-    grid = "".join(f'<line x1="{pl}" x2="{w - pr}" y1="{y(t):.1f}" y2="{y(t):.1f}" class="grid"/>'
-                   f'<text x="{pl - 6}" y="{y(t) + 4:.1f}" class="axis" text-anchor="end">{t / 1000:.1f}k</text>'
-                   for t in ticks)
-    path = " ".join(f"{'M' if i == 0 else 'L'}{x(i):.1f},{y(p):.1f}" for i, (_, p, _) in enumerate(trend))
-    dots = "".join(
-        f'<circle cx="{x(i):.1f}" cy="{y(p):.1f}" r="4" class="dot"/>'
-        f'<circle cx="{x(i):.1f}" cy="{y(p):.1f}" r="12" class="hit" '
-        f'data-tip="{escape(d)} · {_money(p)} pp · {escape(r)}"/>'
-        for i, (d, p, r) in enumerate(trend))
-    labels = (f'<text x="{x(0):.1f}" y="{h - 8}" class="axis">{trend[0][0][5:]}</text>'
-              f'<text x="{x(len(trend) - 1):.1f}" y="{h - 8}" class="axis" text-anchor="end">{trend[-1][0][5:]}</text>')
-    tgt = (f'<line x1="{pl}" x2="{w - pr}" y1="{y(target):.1f}" y2="{y(target):.1f}" class="target"/>'
-           f'<text x="{w - pr}" y="{y(target) - 6:.1f}" class="axis" text-anchor="end">target {_money(target)} pp</text>')
-    last = trend[-1]
-    end = (f'<text x="{x(len(trend) - 1) - 8:.1f}" y="{y(last[1]) - 10:.1f}" class="lbl" text-anchor="end">'
-           f'{_money(last[1])}</text>')
-    table = "".join(f"<tr><td>{escape(d)}</td><td class=num>{_money(p)}</td><td>{escape(r)}</td></tr>"
-                    for d, p, r in reversed(trend))
-    return (f'<div class="chart"><svg viewBox="0 0 {w} {h}" role="img" aria-label="Cheapest cash business return '
-            f'per person by day">{grid}{tgt}<path d="{path}" class="line"/>{dots}{labels}{end}</svg>'
-            f'<div class="tip" hidden></div></div>'
-            f'<details><summary>Table view</summary><table><tr><th>Day</th><th>A$ pp</th><th>Route</th></tr>'
-            f'{table}</table></details>')
-
-
 def _todo(md: str) -> str:
     out, section = [], None
     for line in md.splitlines():
@@ -226,35 +166,6 @@ def _todo(md: str) -> str:
             text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escape(line[5:].strip()))
             out.append(f'<p class="todo{" done" if done else ""}">{"☑" if done else "☐"} {text}</p>')
     return "".join(out) or '<p class="muted">Nothing open.</p>'
-
-
-CSS = """:root{color-scheme:light;--bg:#f6f5f2;--card:#fff;--ink:#191919;--ink2:#666;--line:#e3e1dc;--s1:#257de0;
---good:#0a7d22;--warn:#a36a00;--bad:#c62f30}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121212;--card:#191919;--ink:#efefef;--ink2:#9c9c9c;
---line:#2c2c2c;--s1:#338ced;--good:#3fbf55;--warn:#e0a83a;--bad:#eb6263}}
-*{box-sizing:border-box}body{margin:0;font:15px/1.45 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--ink)}
-main{max-width:1180px;margin:0 auto;padding:20px}h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 10px}
-h3{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--ink2);margin:12px 0 4px}
-header{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:16px}
-section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px;overflow-x:auto}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px}.grid2 section{margin:0}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
-.kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-.kpi .v{font-size:24px;font-weight:600}.kpi .k{color:var(--ink2);font-size:13px}
-.cards{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(290px,1fr))}.card{border:1px solid var(--line);border-radius:8px;padding:10px 12px}
-.big{font-size:22px;font-weight:600}.big small{font-size:13px;color:var(--ink2);font-weight:400}
-table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--ink2);font-weight:500}.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
-.small{font-size:12px}.muted{color:var(--ink2)}.good{color:var(--good)}.warning{color:var(--warn)}.serious{color:var(--bad)}
-ul{margin:0;padding-left:18px}li{margin:3px 0}.todo{margin:4px 0;font-size:14px}.todo.done{color:var(--ink2);text-decoration:line-through}
-code{font-size:12px;word-break:break-all}a{color:var(--s1)}summary{cursor:pointer;color:var(--ink2);font-size:13px;margin-top:8px}
-.chart{position:relative}svg{width:100%;height:auto;display:block}.grid{stroke:var(--line);stroke-width:1}
-.axis{fill:var(--ink2);font-size:11px}.lbl{fill:var(--ink);font-size:12px;font-weight:600}
-.line{fill:none;stroke:var(--s1);stroke-width:2;stroke-linejoin:round}.dot{fill:var(--s1);stroke:var(--card);stroke-width:2}
-.hit{fill:transparent;cursor:crosshair}.target{stroke:var(--good);stroke-width:1.5;stroke-dasharray:4 4}
-.tip{position:absolute;pointer-events:none;background:var(--card);border:1px solid var(--line);border-radius:6px;
-padding:4px 8px;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.12);white-space:nowrap}
-"""
 
 
 def cash_status(rows):
@@ -319,10 +230,7 @@ def render(d: dict) -> str:
             f'<td class="small">{fund}</td></tr>')
     trips = ("<table><tr><th>Status</th><th>Return pp</th><th>Out</th><th>Back</th><th>Days</th>"
              f"<th>Points to fund</th></tr>{''.join(trip_rows)}</table>") if trip_rows else '<p class="muted">No complete trips yet.</p>'
-    bc = d["best_case"]
-    now_best = (bc.get("now") or {}).get("total")
-    best = now_best or (d["trips"][0]["total"] if d["trips"] else None)
-    ever = (bc.get("best_ever") or {}).get("total")
+    ever = (d["best_case"].get("best_ever") or {}).get("total")
 
     # Programs
     prog_rows = "".join(
@@ -339,60 +247,93 @@ def render(d: dict) -> str:
         for a in d["awards"])
     watch = "".join(f"<li>{escape(w)}</li>" for w in d["watch"]) or '<li class="muted">Nothing on watch.</li>'
 
-    fare_rows = "".join(
-        f'<li><a href="{escape(f["url"], quote=True)}">{escape(f["text"])}</a> <span class="small muted">checked '
-        f'{f["checked"]} by {f["by"]}{", sold by " + escape(f["seller"]) if f["seller"] else ""}{"" if f["google"] else ", confirm business on every flight"}</span></li>'
-        for f in d["fares"]) or '<li class="muted">None yet.</li>'
     need_rows = "".join(
         f'<tr><td>{escape(p)}</td><td class="num">{_per1000(x["need"]) if x["need"] > 0 else "not possible"}</td>'
         f'<td class="small">{escape(x["trip"])}</td></tr>'
         for p, x in sorted(d["needed"].items(), key=lambda kv: -kv[1]["need"]))
 
+    fv = d["fares"]
+    lead = fv["returns"][0] if fv["returns"] else None
+    seen, cards = set(), ""
+    for v in fv["returns"]:
+        route = (v["from"], v["to"], v["home_from"])
+        cards += fareview.card(v, tr, v is lead, best=route not in seen)
+        seen.add(route)
+    cards += "".join(fareview.card(v, d["target_oneway"]) for v in fv["oneways"])
+    cards += "".join(fareview.card(v, tr) for v in fv["hidden"])
+    codes = [c for c in AU_ORDER if any(v["from"] == c for v in [*fv["returns"], *fv["oneways"], *fv["hidden"]])]
+    dests = sorted({x[0][4:] for x in fv["days"]}, key=itinerary.city)
+    opt = lambda c: f'<option value="{c}">{escape(itinerary.city(c))}</option>'
+    first = dt.date.fromisoformat(fv["window"][0]) if fv["window"] else None
+    n = (dt.date.fromisoformat(fv["window"][1]) - first).days + 1 if first else 0
+    data = {"target": tr, "days": fv["days"], "dates": [str(first + dt.timedelta(days=i)) for i in range(n)],
+            "from": [c for c in AU_ORDER if any(x[0][:3] == c for x in fv["days"])],
+            "city": {c: itinerary.city(c) for x in fv["days"] for c in x[0].split("-")}}
+    if lead:
+        gap = lead["pp"] - tr
+        head = f"The best trip is {_money(lead['pp'])} per person" + (", under your target" if gap <= 0 else f", {_money(gap)} above your target")
+    else:
+        head = "No real fare fits your dates and stops yet"
+    meters = "".join(f'<p class="small">{escape(name)}: {used:,} of {cap:,}</p><div class="meter"><i style="width:{min(100, used / cap * 100 if cap else 0):.0f}%"></i></div>'
+                     for name, used, cap in d["allowance"])
+    trouble = '<p class="serious">The regular run has not finished for a while. See Status.</p>' if stale else ""
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>fly · dashboard</title>
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="fly">
+<title>fly · trips</title>
 <style>
 {CSS}
-</style></head><body><main>
+</style></head><body data-csrf="<!--csrf-->"><main>
 <!--nav-->
-<header><h1>✈️ fly · Australia ⇄ Europe, business for two</h1>
-<span class="muted">Built {escape(d["built"])} from saved data · read and notify only, never books or buys</span></header>
-<div class="kpis">
-<div class="kpi"><div class="k">Best complete return pp, today's prices</div><div class="v {_status(best, tr, watch_pp)[0] if best else ""}">{_money(best)}</div></div>
-<div class="kpi" title="{escape(f"Out: {(bc.get('best_ever') or {}).get('out', '')} · Back: {(bc.get('best_ever') or {}).get('back', '')}")}"><div class="k">Best case: same seats, every program at its best-ever sale</div><div class="v {_status(ever, tr, watch_pp)[0] if ever else ""}">{_money(ever)}</div><div class="k">the realistic floor; sales never all line up</div></div>
-<div class="kpi"><div class="k">Target return pp</div><div class="v">≤ {_money(tr)}</div><div class="k">or one way ≤ {_money(d["target_oneway"])}</div></div>
-<div class="kpi"><div class="k">Normal cash business return pp</div><div class="v">{_money(d["cash_range"][0])}–{d["cash_range"][1] / 1000:.0f}k</div></div>
-<div class="kpi"><div class="k">Points sales running</div><div class="v">{len(d["promos"])}</div></div>
-<div class="kpi"><div class="k">Award seats in last sweep</div><div class="v">{d["awards_total"]}</div></div>
-</div>
-<section><h2>Health</h2><ul>{"".join(health)}</ul></section>
-<section><h2>💸 Points sales running now</h2><div class="cards">{promo_html}</div></section>
-<section><h2>💵 Best real cash returns (dated, one ticket, per person, without flights within Australia)</h2><ul>{fare_rows}</ul></section>
-<section><h2>Points price needed to reach the one-way target</h2>
-<table><tr><th>Program</th><th>A$ per 1,000</th><th>For this trip</th></tr>{need_rows}</table></section>
-<section><h2>Best complete trips (points, per person, return)</h2>{trips}
-<p class="small muted">Funding assumes two accounts (one each). Points are estimates: check balances, caps and rates before buying. Full detail: Obsidian → Trip comparison.</p></section>
-<div class="grid2">
-<section><h2>Cheapest cash business return, by day seen</h2>{_chart(d["trend"], tr)}</section>
-<section><h2>Cash and points watch</h2><ul>{watch}</ul></section>
-</div>
-<section><h2>Award space to/from Australia, 2+ seats, lowest points first</h2>
-<p class="small muted">Out {" to ".join(d["windows"]["out"] or ["?"])} · back {" to ".join(d["windows"]["back"] or ["?"])}. {d["awards_outside"]} more seats outside these dates are in Obsidian → Award Space Latest.</p>
-<table><tr><th>Date</th><th>Route</th><th>Program</th><th>Points pp</th><th>Seats</th><th>Airlines</th></tr>{awards}</table></section>
-<section><h2>Programs: price per 1,000 points</h2>
-<table><tr><th>Program</th><th>Now</th><th>Normal</th><th>Best seen</th><th>Cap / purchase</th><th>Cap / year</th><th>Account</th></tr>{prog_rows}</table>
-<p class="small muted">⭐ = we hold an account.</p></section>
-<section><h2>To do</h2>{_todo(d["todo"])}</section>
+<header class="top"><h1>{head}</h1>
+<p>Business class for two, Australia to Europe and back, on one booking. Last search {_ago(d["last_run"])}. fly never books or buys.</p>{trouble}
+{fareview.scale(lead and lead["pp"], tr, d["cash_range"])}</header>
+<div class="tabs" role="tablist" aria-label="Views">
+<button role="tab" data-tab="fares" aria-controls="t-fares">Trips</button><button role="tab" data-tab="days" aria-controls="t-days">When to fly</button>
+<button role="tab" data-tab="points" aria-controls="t-points">Points</button><button role="tab" data-tab="status" aria-controls="t-status">Status</button></div>
+
+<div class="tab" id="t-fares" role="tabpanel" aria-label="Trips">
+<div class="filters"><label>Leaving from<select id="f-from"><option value="">Anywhere</option>{"".join(opt(c) for c in codes)}</select></label>
+<label>Show<select id="f-kind"><option value="best">Best trip per route</option><option value="return">All return trips</option><option value="oneway">One-way tickets</option><option value="saved">Saved</option><option value="hidden">Hidden</option></select></label></div>
+{cards}<p id="none" class="muted" hidden>Nothing here with these filters.</p><button id="more" class="ghost" hidden>Show all</button></div>
+
+<div class="tab" id="t-days" role="tabpanel" aria-label="When to fly">
+<section><h2>Cheapest return by departure day</h2>
+<p class="muted">Thousands of A$ per person. Underlined prices are real fares. The rest are listed prices, which usually turn out about {fv.get("usual", 0):.0%} higher. Pick a day to see its trips.</p>
+<div class="filters"><label>To<select id="d-to"><option value="">Anywhere in Europe</option>{"".join(opt(c) for c in dests)}</select></label></div>
+<div style="overflow-x:auto"><table class="grid" id="days"></table></div>
+<div class="key">{"".join(f'<span><i class="b{i}"></i>{x}</span>' for i, x in enumerate([f"up to {_money(tr)}", f"to {_money(tr + 1000)}", f"to {_money(tr + 2000)}", f"to {_money(tr + 3000)}", f"to {_money(tr + 5000)}", "more"], 1))}</div>
+<div id="picks" aria-live="polite"></div></section></div>
+
+<div class="tab" id="t-points" role="tabpanel" aria-label="Points">
+<section><h2>Points sales running now</h2><div class="cards">{promo_html}</div></section>
+<section><h2>Best return trips with points</h2><p class="muted">If every program had its best-ever sale at once, the same seats would cost {_money(ever)} per person.</p>{trips}
+<p class="small muted">Assumes two accounts, one each. Check balances, limits and prices before buying points.</p></section>
+<section><h2>Points price needed to reach {_money(d["target_oneway"])} one way</h2>
+<table><tr><th>Program</th><th class="num">A$ per 1,000</th><th>For this trip</th></tr>{need_rows}</table></section>
+<section><details><summary>Award seats to and from Australia, two or more seats ({len(d["awards"])} lowest)</summary>
+<p class="small muted">Out {" to ".join(d["windows"]["out"] or ["?"])}, home {" to ".join(d["windows"]["back"] or ["?"])}. {d["awards_outside"]} more outside these dates are in Obsidian, Award Space Latest.</p>
+<table><tr><th>Date</th><th>Route</th><th>Program</th><th class="num">Points each</th><th class="num">Seats</th><th>Airlines</th></tr>{awards}</table></details></section>
+<section><details><summary>All programs: price per 1,000 points</summary>
+<table><tr><th>Program</th><th class="num">Now</th><th class="num">Normal</th><th class="num">Best seen</th><th class="num">Limit / purchase</th><th class="num">Limit / year</th><th>Account</th></tr>{prog_rows}</table>
+<p class="small muted">⭐ = you hold an account.</p></details></section></div>
+
+<div class="tab" id="t-status" role="tabpanel" aria-label="Status">
+<section><h2>Search health</h2><ul>{"".join(health)}</ul></section>
+<section><h2>Search allowance</h2>{meters}</section>
+<section><h2>Being watched</h2><ul>{watch}</ul></section>
+<section><h2>To do</h2>{_todo(d["todo"])}</section></div>
 </main>
-<script>
-document.querySelectorAll('.chart').forEach(c=>{{const t=c.querySelector('.tip');
-c.querySelectorAll('.hit').forEach(h=>{{h.addEventListener('mouseenter',e=>{{t.textContent=h.dataset.tip;t.hidden=false;
-const r=c.getBoundingClientRect(),b=h.getBoundingClientRect();t.style.left=Math.min(b.left-r.left,r.width-t.offsetWidth)+'px';
-t.style.top=(b.top-r.top-30)+'px'}});h.addEventListener('mouseleave',()=>t.hidden=true)}})}});
-</script></body></html>"""
+<script type="application/json" id="data">{fareview.script_json(data)}</script>
+<script>{JS}</script></body></html>"""
+
+
+def live(agent, nav: str, token: str) -> str:
+    """The page for a signed-in person, from the data as it is now."""
+    return render(collect(agent)).replace("<!--nav-->", nav, 1).replace("<!--csrf-->", escape(token, quote=True), 1)
 
 
 def build(agent, out: Path = OUT) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render(collect(agent)), encoding="utf-8")
+    out.write_text(render(collect(agent)).replace("<!--csrf-->", ""), encoding="utf-8")
     return out

@@ -33,7 +33,7 @@ CITY = {
 # single-aisle jets: on a long flight the "business" seat is often a recliner, not a flat bed
 NARROWBODY = re.compile(r"\b(737|7M8|A?3(19|20|21)(neo)?|A220|E1[79]\d|E2|CRJ|Embraer|Airbus A3(19|20|21))", re.IGNORECASE)
 
-DEFAULTS = {"max_hours": 30, "long_wait_hours": 6, "min_self_transfer_hours": 3, "narrowbody_hours": 3,
+DEFAULTS = {"max_hours": 30, "long_wait_hours": 6, "min_self_transfer_hours": 3, "narrowbody_hours": 3, "short_connection_minutes": 60,
             "early_hour": 6, "tie_aud_pp": 150}
 
 
@@ -112,6 +112,8 @@ def hm(minutes: float | None) -> str:
     if minutes is None:
         return "?"
     m = round(minutes)
+    if 0 < m < 60:
+        return f"{m} min"
     return f"{m // 60}h{m % 60:02d}" if m % 60 else f"{m // 60} h"
 
 
@@ -243,6 +245,8 @@ def issues(p: Plan, rules: dict | None = None) -> list[tuple[int, str, str]]:
             risk = " (tight!)" if m < c["min_self_transfer_hours"] * 60 else ""
             out.append((1, f"self-transfer {where}{risk}",
                         f"self-transfer in {where}, {stay}{risk}: separate bookings, no protection if late"))
+        elif m < c["short_connection_minutes"]:
+            out.append((1, f"{hm(m)} to change {where}", f"only {hm(m)} to change planes in {where}"))
         elif _overnight(p.flights[w["i"]]["arr"], m):
             out.append((2, f"overnight wait {where}", f"{hours(m)} overnight wait in {where}"))
         elif m >= c["long_wait_hours"] * 60:

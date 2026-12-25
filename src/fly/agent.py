@@ -1217,7 +1217,7 @@ If nothing relevant, return {"offers":[]}."""
         from .cash import CashWatcher
         lines += ["## Current trip watch", *watch, "See [[Trip comparison]] for current complete prices."]
         from . import fares
-        book = fares.ranked(_state("best_fares", {}), CashWatcher(self).prefs(), rules)[:3]
+        book = CashWatcher(self).best_fares()[:3]
         real = [f"💵 {fares.describe(f)}" for f in book] or ["No real cash fare fits the dates and stops yet."]
         lines += ["## Best real cash fares", *real]
         push = ["**Best real cash returns** (dated, one ticket):", *real, *watch[:4], ""] + push

@@ -42,6 +42,24 @@ def problem(segments, prefs, back, rules=None):
     return None
 
 
+def note_price(old, pp, now):
+    """Price history, one entry per change: [[day, A$ pp], ...]. A second look on the same day replaces the first."""
+    hist = [list(x) for x in old.get("history") or []]
+    if not hist and old:
+        hist = [[old["first_seen"][:10], old["landed_pp"]]]
+    day = now.date().isoformat()
+    if hist and hist[-1][0] == day:
+        hist.pop()
+    if not hist or hist[-1][1] != pp:
+        hist.append([day, pp])
+    return hist[-40:]
+
+
+def marked(marks, kind):
+    """Keys the travellers saved ("star") or hid ("hide") in the app."""
+    return {k for k, m in marks.items() if m.get("mark") == kind}
+
+
 def upsert(book, prefs, route, out, back, total, segments, source, by, now, jaw=None):
     k = key(route, out, back, jaw)
     old = book.get(k, {})
@@ -55,6 +73,7 @@ def upsert(book, prefs, route, out, back, total, segments, source, by, now, jaw=
         "total": total,
         "landed_pp": pp,
         "low_pp": min(pp, old.get("low_pp", pp)),
+        "history": note_price(old, pp, now),
         "segments": segments,
         "airlines": sorted({s["airline"] for s in segments if s.get("airline")}),
         "source": source,
@@ -69,13 +88,14 @@ def upsert(book, prefs, route, out, back, total, segments, source, by, now, jaw=
     return book[k]
 
 
-def ranked(book, prefs, rules=None, returns=True):
+def ranked(book, prefs, rules=None, returns=True, hidden=()):
     """Fares that still fit today's rules, cheapest first. Rules may have changed since a fare was stored."""
     today = str(dt.date.today())
     fits = [
         f
-        for f in book.values()
-        if not f.get("gone")
+        for k, f in book.items()
+        if k not in hidden
+        and not f.get("gone")
         and set(f["route"].split("-")) <= set(prefs["positioning"])
         and bool(f["back"]) == returns
         and f["out"] > today
@@ -105,7 +125,9 @@ def sold_by(f):
     return out + ("" if f.get("google_at") else " · confirm business on every flight")
 
 
-def prune(book, limit=300):
+def prune(book, limit=300, keep=()):
+    """Drop past trips, then the most expensive ones. Saved trips stay."""
     today = str(dt.date.today())
     live = {k: f for k, f in book.items() if f["out"] > today}
-    return dict(sorted(live.items(), key=lambda kv: (bool(kv[1].get("gone")), kv[1]["landed_pp"]))[:limit])
+    saved = {k: f for k, f in live.items() if k in keep}
+    return saved | dict(sorted(live.items(), key=lambda kv: (bool(kv[1].get("gone")), kv[1]["landed_pp"]))[:limit])

@@ -60,4 +60,5 @@ enabled = true
 total_cap = 950
 daily_cap = 28
 run_cap = 4
+manual_daily_cap = 12  # extra, for "Check now" in the app and /check on Telegram (a check takes 2–4)
 third_party = true  # include travel-agency fares

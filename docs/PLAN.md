@@ -86,6 +86,7 @@ Design: `vault/Strategy/Cash Fares Research.md`, revised after an independent re
   - Europe→AU one-way sweeps (automatic once Google lists the dates, ~Dec 2026–Jan 2027);
   - newsletters (Beat That Flight, Flight Hacks) via a dedicated mailbox;
 - [x] 2026-12-23: Ignav date scans over the full windows, with a named seller required. Asia-start and split trips removed. Strict stop rules.
+- [x] 2026-12-26: new app (trip cards, day grid, check/save/hide), search around the best finds, route-level price correction, Telegram /trips.
 - [ ] Phase 3 (if useful): Telegram instead of ntfy (two-way). Multi-user only after checking the seats.aero and SerpApi terms.
 
 ### Phase 6 — Hardening

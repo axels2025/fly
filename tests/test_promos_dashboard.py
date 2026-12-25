@@ -41,16 +41,6 @@ def test_points_needed_for_two():
     assert need == {"Virgin Atlantic Flying Club": 320_000, "Air France KLM Flying Blue": 141_000}
 
 
-def test_cash_trend_europe_only_cheapest_per_day():
-    rows = [
-        {"kind": "calendar_rt", "route": "MEL-FRA", "total_aud": 16000, "pax": 2, "observed_at": "2026-12-15T01:00"},
-        {"kind": "calendar_rt", "route": "MEL-MAD", "total_aud": 14000, "pax": 2, "observed_at": "2026-12-15T02:00"},
-        {"kind": "feed", "trip": "return", "price_basis": "per_person", "cabin": "business", "origins": ["SYD"],
-         "destinations": ["SGN"], "price_aud": 1750, "observed_at": "2026-12-15T03:00"},
-    ]
-    assert dashboard.cash_trend(rows, {"FRA", "MAD"}) == [("2026-12-15", 7000.0, "MEL-MAD")]
-
-
 def test_best_return_respects_stay():
     outs = [(2000, "2027-04-05", "cheap early"), (2500, "2027-04-20", "later")]
     backs = [(1800, "2027-09-10", "too soon for early"), (2600, "2027-10-01", "ok")]

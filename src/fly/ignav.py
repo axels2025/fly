@@ -16,7 +16,8 @@ from .config import ROOT
 
 BASE = "https://ignav.com/api/fares/"
 STATE = ROOT / "state"
-DEFAULTS = {"enabled": True, "total_cap": 950, "daily_cap": 28, "run_cap": 4, "third_party": True}
+DEFAULTS = {"enabled": True, "total_cap": 950, "daily_cap": 28, "run_cap": 4, "manual_daily_cap": 12, "third_party": True}
+MANUAL = "check-"  # run ids of checks asked for in the app or on Telegram: their own daily allowance
 
 
 class IgnavLimit(RuntimeError):
@@ -36,14 +37,16 @@ def available(settings) -> bool:
 def usage() -> dict:
     p = STATE / "ignav_usage.json"
     u = json.loads(p.read_text()) if p.exists() else {}
-    return {"total": 0, "days": {}, "runs": {}, **u}
+    return {"total": 0, "days": {}, "manual": {}, "runs": {}, **u}
 
 
 def left(cfg: dict, run_id: str) -> int:
     u = usage()
+    manual = run_id.startswith(MANUAL)
+    cap = cfg.get("manual_daily_cap", 12) if manual else cfg["daily_cap"]
     return min(
         cfg["total_cap"] - u["total"],
-        cfg["daily_cap"] - u["days"].get(str(dt.date.today()), 0),
+        cap - u["manual" if manual else "days"].get(str(dt.date.today()), 0),
         cfg["run_cap"] - u["runs"].get(run_id, 0),
     )
 
@@ -52,7 +55,8 @@ def _count(run_id: str) -> None:
     u = usage()
     day = str(dt.date.today())
     u["total"] += 1
-    u["days"][day] = u["days"].get(day, 0) + 1
+    days = u["manual" if run_id.startswith(MANUAL) else "days"]
+    days[day] = days.get(day, 0) + 1
     u["runs"] = {**dict(list(u["runs"].items())[-50:]), run_id: u["runs"].get(run_id, 0) + 1}
     STATE.mkdir(exist_ok=True)
     (STATE / "ignav_usage.json").write_text(json.dumps(u, indent=1))

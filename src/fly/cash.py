@@ -524,8 +524,13 @@ class CashWatcher:
         book = _state("best_fares", {})
         fares.upsert(book, self.prefs(), item["route"], f.out_date, f.back_date, f.total_aud, f.segments, f.source,
                      "Google Flights", dt.datetime.now(), f.back_origin)
-        _set_state("best_fares", fares.prune(book))
+        _set_state("best_fares", fares.prune(book, keep=fares.marked(_state("trip_marks", {}), "star")))
         return True
+
+    def best_fares(self, returns=True) -> list[dict]:
+        """Real fares that fit, cheapest first, without the ones a traveller hid."""
+        hidden = fares.marked(_state("trip_marks", {}), "hide")
+        return fares.ranked(_state("best_fares", {}), self.prefs(), self.r, returns, hidden)
 
     def near_miss(self) -> float:
         return float(self.cfg.get("near_miss_return_pp", 6500))
@@ -534,7 +539,7 @@ class CashWatcher:
         """Ignav doesn't state the cabin of each flight, so near-target fares get a second look at Google."""
         old = (dt.datetime.now() - dt.timedelta(days=3)).isoformat()
         queue = _state("cash_queue", [])
-        for f in fares.ranked(_state("best_fares", {}), self.prefs(), self.r)[:3]:
+        for f in self.best_fares()[:3]:
             pair = {"outbound_date": f["out"], "return_date": f["back"]}
             if f["landed_pp"] > self.near_miss() or f["jaw"] or (f.get("google_tried") or f["google_at"] or "") > old:
                 continue
@@ -547,7 +552,7 @@ class CashWatcher:
         _set_state("cash_queue", queue)
 
     def fare_lines(self, n=10):
-        ranked = fares.ranked(_state("best_fares", {}), self.prefs(), self.r)
+        ranked = self.best_fares()
         rows = [f for i, f in enumerate(ranked) if [x["route"] for x in ranked[:i]].count(f["route"]) < 2][:n]
         out = [
             f"- [{fares.describe(f)}]({f['source']}) · checked {f['last_checked'][:10]} by {f['by']}"

@@ -21,6 +21,7 @@ CABIN_WORDS = {"economy": "economy", "premium": "premium", "premium economy": "p
 HELP = ("I look for cheap flights for you and send a message when a price is at or below your limit.\n"
         "/new · start a new search\n/list · your searches\n/pause 2 · /resume 2 · /remove 2\n/cancel · stop what "
         "we're doing\nI only read prices. I never book or buy anything.")
+ADMIN_HELP = "\n\nMain Europe trip:\n/trips · best fares now\n/check 1 · look one up now\n/save 1 · follow it"
 STEPS = ["from", "to", "trip", "dates", "stay", "cabin", "pax", "max", "confirm"]
 QUESTIONS = {
     "from": ("Where from? Airport codes, e.g. MEL (up to 3: MEL, AVV).", None),
@@ -150,6 +151,25 @@ def _person_by_chat(folks: dict, chat_id: str):
     return None
 
 
+def trips_text(agent, n: int = 5) -> tuple[str, list[dict]]:
+    """The best real trips for the main journey, one per route, numbered for /check."""
+    from . import fareview, itinerary
+    seen, out = set(), []
+    for t in fareview.collect(agent)["returns"]:
+        route = (t["from"], t["to"], t["home_from"])
+        if route not in seen:
+            seen.add(route)
+            out.append(t)
+    out = out[:n]
+    lines = [f"{i}. A${t['pp']:,.0f} each · {itinerary.city(t['from'])} – {itinerary.city(t['to'])}, "
+             f"{fareview.day(t['out'])} – {fareview.day(t['back'], True)} · {'/'.join(t['airlines'][:2])}"
+             f"{' · ' + t['seller'] if t['seller'] else ''} · checked {fareview.ago(t['checked'])}{' ⭐' if t['mark'] == 'star' else ''}"
+             for i, t in enumerate(out, 1)]
+    if not lines:
+        return "No real fare fits your dates and stops yet.", []
+    return "Best business trips right now, per person:\n" + "\n".join(lines) + "\n\n/check 1 · look the price up now\n/save 1 · follow it", out
+
+
 def handle(v, settings, msg: dict, convo: dict) -> None:
     """One incoming private message."""
     from . import notify, people
@@ -175,7 +195,29 @@ def handle(v, settings, msg: dict, convo: dict) -> None:
     mine = [w for _, _, w in watches.load(v) if w.owner == who.name]
     cmd, *arg = text.split(maxsplit=1)
     if cmd in ("/help", "/start"):
-        return reply(HELP)
+        return reply(HELP + (ADMIN_HELP if who.admin else ""))
+    if cmd in ("/trips", "/check", "/save") and who.admin:
+        from . import fareview
+        from .agent import Agent
+        agent = Agent(settings, dry_run=True)
+        if cmd == "/trips":
+            answer, shown = trips_text(agent)
+            convo["trips:" + cid] = [t["key"] for t in shown]  # so numbers mean the list they last saw
+            return reply(answer)
+        try:
+            i = int(arg[0]) - 1
+            if i < 0:
+                raise IndexError
+            key = convo["trips:" + cid][i]
+        except (IndexError, ValueError, KeyError):
+            return reply(f"Which one? Send /trips first, then e.g. {cmd} 1.")
+        if cmd == "/save":
+            try:
+                return reply(fareview.set_mark(agent, key, "star"))
+            except ValueError as e:
+                return reply(f"Not saved: {e}.")
+        reply("Checking with the sellers. This takes up to a minute.")
+        return reply(fareview.check_now(agent, key))
     if cmd == "/list":
         return reply(list_text(mine))
     if cmd in ("/pause", "/resume", "/remove"):

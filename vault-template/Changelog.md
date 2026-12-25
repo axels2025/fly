@@ -3,6 +3,24 @@ type: docs
 ---
 # Changelog
 
+## 2026-12-26 · New app, smarter fare search, save and hide trips
+
+**The app**
+- **Trips** opens with the best real fare and how far it is from your target. Each trip shows its flights and stops to scale, the seller, the price for two and what to check before paying.
+- **When to fly** shows the cheapest known return for every departure day from each Australian city. Pick a day to see its trips.
+- **Check now** looks one trip up with the sellers while you wait. **Save** has fly check a trip daily and message you when it gets 3% cheaper or is no longer sold. **Hide** removes a trip from the app and from all messages.
+- Points and technical details moved to their own tabs. The page always shows the latest saved data.
+- The old price chart is gone: it mostly showed which routes had been searched that day.
+
+**The search**
+- fly now looks around its best finds: other return dates with the same flight out, nearby departure days, and Frankfurt, Amsterdam and Paris on the same dates. Every other lookup goes there.
+- Listed prices are corrected by how each route usually turns out. On average the real price has been about 19% higher.
+- Connections under 60 minutes are flagged.
+
+**Telegram** (admins): `/trips` lists the best fares, `/check 1` looks one up now, `/save 1` follows it.
+
+Checks you ask for have their own allowance of 12 requests a day (2 to 4 per check), from the same one-off total of 950.
+
 ## 2026-12-23 · Flights within Australia no longer counted
 
 - Prices and the A$5,000 / A$2,500 targets no longer include a flight between Melbourne and another departure airport. You look for those yourself. A trip from elsewhere says "plus your own flights Melbourne–Perth", for example.

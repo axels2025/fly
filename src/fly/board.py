@@ -31,6 +31,31 @@ def report(result, cash, economy):
     return "\n".join(lines)
 
 
+def saved_alerts(agent, book, marks, sent, now, prefs):
+    """Messages about trips saved in the app: 3% cheaper than when saved (or last told), or no longer sold."""
+    n = 0
+    for k in fares.marked(marks, "star"):
+        f, told = book.get(k), sent.get("saved:" + k, {})
+        if not f:
+            continue
+        if told.get("at", "") < marks[k].get("at", ""):
+            told = {}  # saved again since
+        if f.get("gone"):
+            if not told.get("gone") and f["gone"] > marks[k].get("at", ""):
+                agent._push("Saved trip no longer sold", fares.describe(f), "default")
+                sent["saved:" + k] = {**told, "at": now.isoformat(), "gone": True}
+                n += 1
+            continue
+        f = {**f, "landed_pp": fares.landed(f["route"], f["total"], prefs, bool(f["back"]), f.get("jaw"))}
+        base = told.get("per_direction") or marks[k].get("pp")
+        if base and f["landed_pp"] <= 0.97 * base:
+            agent._push(f"⭐ Saved trip now A${f['landed_pp']:,.0f} pp (was A${base:,.0f})",
+                        fares.describe(f) + fares.sold_by(f), "high")
+            sent["saved:" + k] = {"at": now.isoformat(), "per_direction": f["landed_pp"]}
+            n += 1
+    return n
+
+
 def publish(agent, offline=False):
     w = CashWatcher(agent)
     cfg = w.cfg
@@ -93,7 +118,7 @@ def publish(agent, offline=False):
             lines.extend(["", report(r, cash, w.economy_ref()).replace("\n", "  \n")])
             if r.stay and r.total <= 2 * cfg["watch_return_pp"] and (not valid or r.total > 2 * target):
                 watch.append(("" if valid else "Check funding · ") + r.describe())
-    book = fares.ranked(_state("best_fares", {}), prefs, rules)
+    book = w.best_fares()
     lines += ["## Best real fares found", *w.fare_lines()]
     lines.append("## Other cash leads · unverified")
     for name, price in _state("cash_best", {}).items():
@@ -136,6 +161,8 @@ def publish(agent, offline=False):
         key=lambda r: (not bool(r.stay), r.total),
     )
     issued = set()
+    if saved_alerts(agent, _state("best_fares", {}), _state("trip_marks", {}), sent, now, prefs):
+        _set_state("trip_alerts", sent)
     # A date-scan fare under target that Google hasn't confirmed yet (its quota may be used up) is still worth a look.
     top = next((f for f in book if f["landed_pp"] <= target and recent(f["last_checked"], hours)), None)
     if top and not (cash and cash.total <= 2 * target):

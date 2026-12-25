@@ -2,16 +2,23 @@
 
 Each run splits its requests between routes named in new sale posts, routes not checked lately, and more stay
 lengths on the cheapest routes so far. The cheapest dates are then opened to see the actual flights.
+
+Date-scan prices are poor guides: the real price can be 20% lower or 70% higher, and it differs by route. So dates
+are ranked by the price a route usually turns out to have, and every other look goes to the neighbours of the best
+real fares (same flight out with other return dates, other gateways on the same dates).
 """
 
 import datetime as dt
+import itertools
 
-from . import fares, ignav
+from . import fares, ignav, itinerary
 
 EUROPE = ["FRA", "AMS", "CDG", "MUC", "BER", "DUS", "MAD", "BUD", "IST", "LHR", "VIE", "MXP",
           "FCO", "BCN", "ZRH", "PRG", "WAW", "BRU", "CPH", "ATH", "ARN", "HEL", "LIS", "DUB"]
 AUSTRALIA = ["SYD", "PER", "BNE", "ADL"]
 RESCAN_DAYS, RECHECK_DAYS, KEEP_DAYS = 7, 3, 14
+SAVED_DAYS = 1  # trips saved in the app are looked at daily
+MISS = 1.6  # a date with no trip that fits counts as this much dearer than listed
 
 
 def routes(w):
@@ -88,19 +95,66 @@ def tasks(w, log, best, leads, now):
                 yield job
 
 
-def unchecked(grid, checked, prefs, now):
+def realism(checked):
+    """Real price ÷ date-scan price per route, pulled towards the overall average while a route has few looks."""
+    seen = {}
+    for k, c in checked.items():
+        if c.get("price"):
+            seen.setdefault(k.split(":")[0], []).append(c["fare"] / c["price"] if c.get("fare") else MISS)
+    every = [x for xs in seen.values() for x in xs]
+    usual = sum(every) / len(every) if every else 1.0
+    return {r: (2 * usual + sum(xs)) / (2 + len(xs)) for r, xs in seen.items()}, usual
+
+
+def neighbours(book, grid, checked, prefs, rules, now, hidden=(), top=3):
+    """Date pairs next to the best real fares, nearest first, that nobody has looked at this week.
+
+    A low fare depends on cheap seats on the long flights. If they were there once, they are often there with
+    another return date, or to another gateway on the same days."""
+    old = (now - dt.timedelta(days=RESCAN_DAYS)).isoformat()
+    free = [p for p in ("FRA", "AMS", "CDG") if p in prefs["positioning"]]
+    lists = []
+    for f in [f for f in fares.ranked(book, prefs, rules, hidden=hidden) if not f["jaw"]][:top]:
+        o, d = f["route"].split("-")
+        out, back = dt.date.fromisoformat(f["out"]), dt.date.fromisoformat(f["back"])
+        arrive = dt.date.fromisoformat(itinerary.directions(f["segments"])[0][-1]["arr"][:10])
+        near = [(p, 0, 0) for p in free if p != d]
+        for n in (1, 2, 3, 4, 5, 7):
+            near += [(d, 0, n), (d, 0, -n)] + ([(d, n, 0), (d, -n, 0)] if n <= 3 else [])
+        mine = []
+        for p, a, b in near:
+            go, home = out + dt.timedelta(days=a), back + dt.timedelta(days=b)
+            stay = (home - arrive).days - a
+            k = fares.key(f"{o}-{p}", str(go), str(home))
+            if (
+                go > now.date()
+                and prefs["out_window"][0] <= str(go) <= prefs["out_window"][1]
+                and prefs["back_window"][0] <= str(home) <= prefs["back_window"][1]
+                and prefs["min_stay"] <= stay <= prefs["max_stay"]
+                and k not in hidden
+                and checked.get(k, {}).get("at", "") < old
+                and book.get(k, {}).get("last_checked", "") < old
+            ):
+                mine.append((k, f"{o}-{p}", str(go), str(home), grid.get(k, {}).get("price")))
+        lists.append(mine)
+    out = [x for group in itertools.zip_longest(*lists) for x in group if x]
+    return list(dict.fromkeys(out))
+
+
+def unchecked(grid, checked, prefs, now, hidden=()):
     """Cheapest dated prices whose flights have not been looked at since the price last moved."""
     old = (now - dt.timedelta(days=RESCAN_DAYS)).isoformat()
-    rows, opened = [], {}
+    (real, usual), rows, opened = realism(checked), [], {}
     for k, c in checked.items():
         opened[k.split(":")[0]] = opened.get(k.split(":")[0], 0) + (c["at"] > old)
     for k, g in grid.items():
         c = checked.get(k)
-        if c and c["at"] > old and abs(g["price"] - c["price"]) <= 0.01 * c["price"]:
+        if k in hidden or (c and c["at"] > old and abs(g["price"] - (c["price"] or g["price"])) <= 0.01 * g["price"]):
             continue
         route, out, back, _ = k.split(":")
         # 2% handicap per recent look, so one route with many similar dates can't take every lookup.
-        rank = fares.landed(route, g["price"], prefs) * (1 + 0.02 * opened.get(route, 0))
+        likely = fares.landed(route, g["price"] * real.get(route, usual), prefs)
+        rank = likely * (1 + 0.02 * opened.get(route, 0))
         rows.append((rank, k, route, out, back, g["price"]))
     return sorted(rows)
 
@@ -140,6 +194,40 @@ def open_fare(w, cfg, book, route, out, back, now):
     return f, None
 
 
+def check_one(w, state, save, key, now=None):
+    """Look up one trip now, because a traveller asked. Returns (fare or None, message)."""
+    now = now or dt.datetime.now()
+    route, out, back, jaw = key.split(":")
+    if not back or jaw or not fares.allowed(route, w.a):
+        return None, "Only return trips from the same European airport can be checked here."
+    cfg, found = ignav.config(w.a.s), {}
+    if ignav.left(cfg, w.run_id) < 2:
+        return None, "No checks left today. fly keeps some requests for its own searches."
+    try:
+        fare, why = open_fare(w, cfg, found, route, out, back, now)
+    except RuntimeError as exc:
+        return None, f"The fare service didn't answer ({exc}). Try again later."
+    # Read again just before writing: the search above can take a minute.
+    book, checked, stamp = state("best_fares", {}), state("scan_checked", {}), now.isoformat(timespec="seconds")
+    before = book[key]["total"] if key in book else None
+    before = before and fares.landed(route, before, w.prefs())
+    if fare:
+        fares.upsert(book, w.prefs(), route, out, back, fare["total"], fare["segments"], fare["source"], "Ignav", now)
+        book[key].update(seller=fare["seller"], buy_url=fare["buy_url"])
+        pp = book[key]["landed_pp"]
+        change = "" if before is None or before == pp else f", {'down' if pp < before else 'up'} from A${before:,.0f}"
+        note = f"A${pp:,.0f} per person{change}, sold by {fare['seller']}."
+    else:
+        if key in book:
+            book[key]["gone"] = stamp
+        note = f"No trip that fits: {why}."
+    checked[key] = {"price": state("scan_grid", {}).get(key, {}).get("price"), "at": stamp, "fits": bool(fare),
+                    "fare": fare and fare["total"], "why": why}
+    save("best_fares", book)
+    save("scan_checked", checked)
+    return fare, note
+
+
 def run(w, state, save, now=None):
     now = now or dt.datetime.now()
     cfg, prefs = ignav.config(w.a.s), w.prefs()
@@ -148,6 +236,8 @@ def run(w, state, save, now=None):
         return "date scan: request cap reached"
     log, grid = state("scan_log", {}), state("scan_grid", {})
     checked, book = state("scan_checked", {}), state("best_fares", {})
+    marks = state("trip_marks", {})
+    saved, hidden = fares.marked(marks, "star"), fares.marked(marks, "hide")
     keep = (now - dt.timedelta(days=KEEP_DAYS)).isoformat()
     grid = {
         k: g
@@ -189,13 +279,22 @@ def run(w, state, save, now=None):
                 grid[fares.key(job["route"], x["outbound_date"], x["return_date"])] = {"price": x["price"], "at": stamp}
         # Known good fares first when their last look is getting old, then the cheapest unopened dates.
         old = (now - dt.timedelta(days=RECHECK_DAYS)).isoformat()
-        again = [f for f in fares.ranked(book, prefs, w.r)[:3] if f["last_checked"] < old and not f["jaw"]]
-        jobs = [(None, fares.key(f["route"], f["out"], f["back"]), f["route"], f["out"], f["back"], f["total"]) for f in again[:1]]
+        daily = (now - dt.timedelta(days=SAVED_DAYS)).isoformat()
+        good = [f for f in fares.ranked(book, prefs, w.r, hidden=hidden) if not f["jaw"]]
+        again = [f for f in good if fares.key(f["route"], f["out"], f["back"]) in saved and f["last_checked"] < daily]
+        again = sorted(again, key=lambda f: f["last_checked"]) + [f for f in good[:3] if f["last_checked"] < old]
+        jobs = [(fares.key(f["route"], f["out"], f["back"]), f["route"], f["out"], f["back"], f["total"]) for f in again[:1]]
+        last = max(checked.values(), key=lambda c: c["at"], default={})
+        turn = last.get("how") != "near"
         while ignav.left(cfg, w.run_id) >= 2:  # the flights, then who sells them
-            job = jobs.pop() if jobs else next(iter(unchecked(grid, checked, prefs, now)), None)
+            near = neighbours(book, grid, checked, prefs, w.r, now, hidden) if turn and not jobs else []
+            how = "again" if jobs else "near" if near else "date"
+            job = (jobs or near or [x[1:] for x in unchecked(grid, checked, prefs, now, hidden)[:1]] or [None])[0]
             if not job:
                 break
-            _, k, route, out, back, price = job
+            turn = turn if jobs else not turn
+            jobs = []
+            k, route, out, back, price = job
             opens += 1
             try:
                 fare, why = open_fare(w, cfg, book, route, out, back, now)
@@ -203,15 +302,15 @@ def run(w, state, save, now=None):
                 if isinstance(exc, ignav.IgnavLimit):
                     raise
                 w.log.append(f"Flight lookup {route} {out} failed ({exc})")
-                checked[k] = {"price": price, "at": stamp, "fits": False, "fare": None, "why": "lookup failed"}
+                checked[k] = {"price": price, "at": stamp, "fits": False, "fare": None, "why": "lookup failed", "how": how}
                 continue
             if not fare and k in book:
                 book[k]["gone"] = stamp
-            checked[k] = {"price": price, "at": stamp, "fits": bool(fare), "fare": fare and fare["total"], "why": why}
+            checked[k] = {"price": price, "at": stamp, "fits": bool(fare), "fare": fare and fare["total"], "why": why, "how": how}
     except ignav.IgnavLimit as exc:
         w.log.append(str(exc))
     save("scan_log", log)
     save("scan_grid", grid)
     save("scan_checked", {k: c for k, c in checked.items() if c["at"] > keep})
-    save("best_fares", fares.prune(book))
+    save("best_fares", fares.prune(book, keep=saved))
     return f"date scan: {scans} date grids, {opens} trips opened, {len(grid)} dated prices known"

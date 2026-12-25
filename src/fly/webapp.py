@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import hmac
+import json
 import secrets as pysecrets
 import threading
 import time
@@ -23,7 +24,8 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import frontmatter
 
-from . import dashboard, people, secrets, settings_edit, watches
+from . import dashboard, fareview, people, secrets, settings_edit, watches
+from .appstyle import CSS
 from .config import ROOT, load_settings
 from .vault import Vault, slug
 
@@ -128,30 +130,22 @@ class App:
         return people.load(self.v)
 
 
+def navigation(who: people.Person | None, title: str) -> str:
+    if not who:
+        return ""
+    links = [("/", "Trips"), ("/watches", "Searches"), ("/people", "People"), ("/settings", "Trip settings")]
+    links = links if who.admin else [("/watches", "Searches")]
+    here = lambda t: ' aria-current="page"' if t == title else ""
+    return ('<nav class="nav">' + "".join(f'<a href="{u}"{here(t)}>{t}</a>' for u, t in links)
+            + f'<span class="muted">{escape(who.name)}</span></nav>')
+
+
 def page(title: str, body: str, who: people.Person | None, token: str = "", flash: str = "") -> str:
-    nav = ""
-    if who:
-        links = [("/", "Dashboard"), ("/watches", "Searches")] if who.admin else [("/watches", "My searches")]
-        if who.admin:
-            links += [("/people", "People"), ("/settings", "Trip settings")]
-        nav = ('<nav class="nav">' + "".join(f'<a href="{u}">{t}</a>' for u, t in links)
-               + f'<span class="muted">{escape(who.name)}</span></nav>')
+    nav = navigation(who, title)
     fl = f'<p class="flash">{escape(flash)}</p>' if flash else ""
     return (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width, initial-scale=1"><title>fly · {escape(title)}</title>'
-            f"<style>{dashboard.CSS}{EXTRA_CSS}</style></head><body><main>{nav}{fl}{body}</main></body></html>")
-
-
-EXTRA_CSS = """
-.nav{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:14px}.nav a{font-weight:600;text-decoration:none}
-.nav span{margin-left:auto}.flash{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--s1);
-padding:8px 12px;border-radius:6px}form.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
-label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--ink2)}
-input,select{font:inherit;padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
-button{font:inherit;padding:7px 14px;border-radius:6px;border:1px solid var(--s1);background:var(--s1);color:#fff;cursor:pointer}
-button.ghost{background:transparent;color:var(--s1)}form.inline{display:inline}.chk{flex-direction:row;align-items:center}
-.wide{grid-column:1/-1}
-"""
+            f"<style>{CSS}</style></head><body><main>{nav}{fl}{body}</main></body></html>")
 
 
 def _opt(value: str, label: str, current: str) -> str:
@@ -275,7 +269,7 @@ def settings_page(app: App, token: str) -> str:
         lab = escape(settings_edit.LABELS[fid])
         if kind == "dates":
             a, b = (str(x)[:10] for x in (cur or ["", ""]))
-            fields.append(f'<label>{lab}<span style="display:flex;gap:6px"><input type="date" name="{fid}_a" value="{a}">'
+            fields.append(f'<label>{lab}<span style="display:flex;gap:6px;flex-wrap:wrap"><input type="date" name="{fid}_a" value="{a}">'
                           f'<input type="date" name="{fid}_b" value="{b}"></span></label>')
         else:
             val = ", ".join(cur) if isinstance(cur, list) else ("" if cur is None else str(cur))
@@ -389,17 +383,18 @@ def make_handler(app: App, via_tunnel: bool):
             return csrf(base, app.key)
 
         # responses -----------------------------------------------------
-        def send(self, html: str, code: int = 200, headers: dict | None = None):
+        def send(self, html: str, code: int = 200, kind: str = "text/html; charset=utf-8"):
             data = html.encode()
             self.send_response(code)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Cache-Control", "no-store")
-            for k, v in (headers or {}).items():
-                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
+
+        def send_json(self, value: dict, code: int = 200):
+            self.send(json.dumps(value), code, kind="application/json")
 
         def redirect(self, to: str, cookie: str | None = None):
             self.send_response(303)
@@ -429,9 +424,11 @@ def make_handler(app: App, via_tunnel: bool):
                 return self.redirect("/login")
             t = self.token()
             if u.path == "/" and who.admin:
-                html = dashboard.OUT.read_text() if dashboard.OUT.exists() else page("Dashboard", "<p>Building…</p>", who)
-                nav = page("", "", who).split("<main>", 1)[1].split("</main>", 1)[0]
-                return self.send(html.replace("<!--nav-->", nav))
+                from .agent import Agent
+                return self.send(dashboard.live(Agent(load_settings(), dry_run=True), navigation(who, "Trips"), t))
+            if u.path == "/fares/job" and who.admin:
+                job = fareview.JOBS.get((q.get("key") or [""])[0], {"busy": False, "text": "No check is running."})
+                return self.send_json(job)
             if u.path in ("/", "/watches"):
                 return self.send(page("Searches", watches_page(app, who, t, (q.get("edit") or [None])[0]), who, t,
                                       (q.get("msg") or [""])[0]))
@@ -461,6 +458,17 @@ def make_handler(app: App, via_tunnel: bool):
             who = self.who()
             if not who or not hmac.compare_digest((f.get("csrf") or [""])[0], self.token()):
                 return self.send(page("Expired", "<p>Your session expired. <a href='/'>Reload</a>.</p>", who), 403)
+            if u.path in ("/fares/mark", "/fares/check") and who.admin:
+                from .agent import Agent
+                agent, key = Agent(load_settings(), dry_run=True), (f.get("key") or [""])[0]
+                try:
+                    if u.path == "/fares/check":
+                        fareview.start_check(agent, key)
+                        return self.send_json({"text": "Checking."})
+                    with app.lock:
+                        return self.send_json({"text": fareview.set_mark(agent, key, (f.get("mark") or [""])[0])})
+                except ValueError as e:
+                    return self.send_json({"text": f"Not done: {e}."}, 400)
             try:
                 with app.lock:
                     if u.path == "/watches/save":
