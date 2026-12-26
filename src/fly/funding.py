@@ -68,8 +68,8 @@ def choices(account, today):
     return result
 
 
-def fund(program, need, accounts, estimate, today):
-    """Require documented pooling or individually feasible redemptions for both travellers."""
+def fund(program, need, accounts, estimate, today, pax=2):
+    """Require documented pooling or individually feasible redemptions for every traveller (one account each)."""
     choices_by_account = [choices(a, today) for a in accounts]
     usable = [(a, c) for a, c in zip(accounts, choices_by_account) if c]
     best = None
@@ -78,9 +78,9 @@ def fund(program, need, accounts, estimate, today):
             continue
         active = [(a, c) for (a, _), c in zip(usable, combo) if c[0]]
         pooled = all(a.get("pool") for a, c in active)
-        if len(active) > 1 and not pooled and (len(active) != 2 or min(c[0] for a, c in active) < need / 2):
+        if len(active) > 1 and not pooled and (len(active) != pax or min(c[0] for a, c in active) < need / pax):
             continue
-        if len(active) == 1 and not active[0][0].get("can_book_two") and not pooled:
+        if pax > 1 and len(active) == 1 and not active[0][0].get("can_book_two") and not pooled:
             continue
         remaining = need
         paid = value = 0
@@ -88,7 +88,7 @@ def fund(program, need, accounts, estimate, today):
         deadlines = []
         for a, c in sorted(active, key=lambda x: x[1][2] / x[1][7]):
             pts, price, unit, msg, until, bought, block, ratio = c
-            use = min(remaining, pts) if pooled or len(active) == 1 else need // 2
+            use = min(remaining, pts) if pooled or len(active) == 1 else need // pax
             if not use:
                 continue
             transferred = max(a.get("minimum", 1), math.ceil(use / ratio / block) * block)

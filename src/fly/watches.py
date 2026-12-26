@@ -2,10 +2,13 @@
 
 A watch note (vault/Watches/<title>.md) holds the request in frontmatter:
   owner, from [..], to [..], trip (return | oneway), depart_from, depart_to, stay_min, stay_max,
-  cabin (economy | premium | business | first), pax, max_price_aud_pp, sources [cash, award], status (active | paused)
+  cabin (economy | premium | business | first), pax, children (of those), max_price_aud_pp, sources [cash, award],
+  status (active | paused), id, shared_with [..], home [..], back_from, back_to, and the flight rules max_stops,
+  max_wait_hours, min_stopover_hours, max_stopover_hours, stopover_airports, max_journey_hours, avoid_airlines
 and fly writes the latest results back (best_cash_*, best_award_*, checked_*, alerted_pp).
 
-Cash: one Google Flights calendar search per check (cheapest date in the window, priced for the whole party).
+Cash: trips.py searches real flights with the fare service. Only when its allowance is used up, one Google Flights
+calendar search per check (cheapest date in the window, priced for the whole party, flights not checked).
 Award: one seats.aero cached search per direction, the right cabin with enough seats, priced at the program's
 current points price plus taxes (cautious estimate per cabin).
 """
@@ -13,6 +16,7 @@ current points price plus taxes (cautious estimate per cabin).
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 from dataclasses import dataclass, field
 
 CABINS = {"economy": ("Y", "1"), "premium": ("W", "2"), "business": ("J", "3"), "first": ("F", "4")}
@@ -20,6 +24,9 @@ TAX_ESTIMATE = {"economy": 250.0, "premium": 350.0, "business": 600.0, "first": 
 AWARD_EVERY_DAYS = 2
 MIN_CASH_EVERY_DAYS = 3
 HORIZON_DAYS = 330  # Google shows ~11 months ahead
+MAX_FROM, MAX_TO = 5, 8
+STOP_KEYS = ("max_stops", "max_wait_hours", "min_stopover_hours", "max_stopover_hours", "stopover_airports",
+             "max_journey_hours", "avoid_airlines")
 
 
 @dataclass
@@ -36,22 +43,38 @@ class Watch:
     max_pp: float | None = None
     sources: list[str] = field(default_factory=lambda: ["cash", "award"])
     status: str = "active"
+    name: str = ""  # what its owner calls it; the note's title also names the owner
+    id: str = ""
+    children: int = 0
+    shared: list[str] = field(default_factory=list)
+    home: list[str] = field(default_factory=list)
+    back: tuple[str, str] | None = None
+    stops: dict = field(default_factory=dict)
     meta: dict = field(default_factory=dict)
 
     @property
     def active(self) -> bool:
         return self.status == "active"
 
+    @property
+    def adults(self) -> int:
+        return self.pax - self.children
 
-def _codes(v) -> list[str]:
+
+def _codes(v, most: int = MAX_TO) -> list[str]:
     if isinstance(v, str):
         v = v.replace(",", " ").split()
-    return [str(x).strip().upper() for x in v or [] if str(x).strip()][:3]
+    return list(dict.fromkeys(str(x).strip().upper() for x in v or [] if str(x).strip()))[:most]
+
+
+def new_id(title: str) -> str:
+    """For notes written before ids existed, or by hand. Kept in the note from its first search on."""
+    return hashlib.sha256(title.encode()).hexdigest()[:10]
 
 
 def parse(title: str, m: dict) -> Watch:
     return Watch(
-        title=title, owner=str(m.get("owner") or ""), origins=_codes(m.get("from")), dests=_codes(m.get("to")),
+        title=title, owner=str(m.get("owner") or ""), origins=_codes(m.get("from"), MAX_FROM), dests=_codes(m.get("to")),
         depart=(str(m.get("depart_from"))[:10], str(m.get("depart_to") or m.get("depart_from"))[:10]),
         trip="oneway" if str(m.get("trip")).lower() in ("oneway", "one-way", "one way") else "return",
         stay=(int(m.get("stay_min") or 7), int(m.get("stay_max") or m.get("stay_min") or 21)),
@@ -60,7 +83,11 @@ def parse(title: str, m: dict) -> Watch:
         pax=max(1, int(m.get("pax") or 1)),
         max_pp=float(m["max_price_aud_pp"]) if m.get("max_price_aud_pp") else None,
         sources=[s for s in (m.get("sources") or ["cash", "award"]) if s in ("cash", "award")],
-        status=str(m.get("status") or "active"), meta=dict(m),
+        status=str(m.get("status") or "active"), name=str(m.get("name") or title), id=str(m.get("id") or new_id(title)),
+        children=max(0, min(int(m.get("children") or 0), max(1, int(m.get("pax") or 1)) - 1)),
+        shared=[str(x) for x in m.get("shared_with") or []], home=_codes(m.get("home")),
+        back=(str(m["back_from"])[:10], str(m["back_to"])[:10]) if m.get("back_from") and m.get("back_to") else None,
+        stops={k: m[k] for k in STOP_KEYS if m.get(k) is not None}, meta=dict(m),
     )
 
 
@@ -70,6 +97,10 @@ def problems(w: Watch) -> list[str]:
         out.append("no owner")
     if not w.origins or not w.dests:
         out.append("from/to missing")
+    if set(w.origins) & set(w.dests):
+        out.append("the same airport is in both lists")
+    if not all(c.isascii() and c.isalnum() for c in w.id):
+        out.append("bad id")
     try:
         a, b = (dt.date.fromisoformat(x) for x in w.depart)
         if b < a:
@@ -88,10 +119,11 @@ def window(w: Watch, today: dt.date) -> tuple[str, str] | None:
     return (lo, hi) if lo <= hi else None
 
 
-# ---------------------------------------------------------------- cash
+# ---------------------------------------------------------------- cash (fallback without the fare service)
 def cash_params(w: Watch, win: tuple[str, str]) -> dict:
-    p = {"engine": "google_flights_calendar", "departure_id": ",".join(w.origins), "arrival_id": ",".join(w.dests),
-         "travel_class": CABINS[w.cabin][1], "adults": str(w.pax), "type": "2",
+    p = {"engine": "google_flights_calendar", "departure_id": ",".join(w.origins[:3]), "arrival_id": ",".join(w.dests[:3]),
+         "travel_class": CABINS[w.cabin][1], "adults": str(w.adults), "type": "2",
+         **({"children": str(w.children)} if w.children else {}),
          "date_range_start": win[0], "date_range_end": win[1]}
     if w.trip == "return":
         p.update(type="1", round_trip_days=str((w.stay[0] + w.stay[1]) // 2))
@@ -195,7 +227,7 @@ def alert_text(w: Watch, kind: str, pp: float, detail: str, link: str | None = N
               f"{'s' if w.pax > 1 else ''} · your max A${w.max_pp:,.0f}"),
              f"{'/'.join(w.origins)} → {'/'.join(w.dests)} · {detail}",
              "Points price uses today's buy price plus estimated taxes; check seats and taxes before buying."
-             if kind == "award" else "Google Flights price for the whole party, before bags and seat fees.",
+             if kind == "award" else "Listed on Google Flights. The flights and stops have not been checked against your rules.",
              "fly only reads and tells you about prices; it never books or buys."]
     if link:
         lines.append(link)
@@ -222,11 +254,16 @@ def results_section(w: Watch) -> str:
 
 # ---------------------------------------------------------------- runner (network; used by the agent each run)
 def load(v) -> list[tuple]:
-    folder = v.root / "Watches"
-    return [(p, post, parse(p.stem, post.metadata)) for p, post in v.list("watch")] if folder.exists() else []
+    out = []
+    for p, post in v.list("watch") if (v.root / "Watches").exists() else []:
+        try:
+            out.append((p, post, parse(p.stem, post.metadata)))
+        except (TypeError, ValueError):  # a typo in one note, edited by hand, must not stop the others
+            continue
+    return out
 
 
-def _write(p, post, w: Watch) -> None:
+def write_results(p, post, w: Watch) -> None:
     import frontmatter
     body = post.content
     cut = body.find("## Latest results (fly updates this)")
@@ -242,15 +279,22 @@ def watch_cash_cap(plan: int, main_cap: int) -> int:
 
 
 def run(agent, now: dt.datetime | None = None) -> str:
+    from . import ignav, seatsaero, secrets, serpapi, trips
     from . import people as ppl
-    from . import seatsaero, secrets, serpapi
     from .agent import _set_state, _state
     from .cash import CashWatcher
 
     now = now or dt.datetime.now()
-    items = load(agent.v)
-    if not items:
-        return "watches: none"
+    if not load(agent.v):
+        return "family trips: none"
+    first = ""
+    if getattr(agent, "family_turn", False):
+        try:
+            first = trips.search_next(agent, now) + " · "
+        except Exception as e:  # noqa: BLE001 - points checks must still run
+            first = f"family trip search failed ({type(e).__name__}) · "
+    live = ignav.available(agent.s)
+    items = load(agent.v)  # again: the search above has written its results
     folks = ppl.load(agent.v)
     month = now.strftime("%Y-%m")
     usage = _state("watch_usage", {})
@@ -267,7 +311,7 @@ def run(agent, now: dt.datetime | None = None) -> str:
         w.meta["problem"] = "; ".join(bad) if bad else None
         if bad or not w.active:
             if bad:
-                _write(p, post, w)
+                write_results(p, post, w)
             continue
         person = folks.get(w.owner)
         mine = [x for _, _, x in items if x.owner == w.owner and x.active and "cash" in x.sources]
@@ -275,7 +319,7 @@ def run(agent, now: dt.datetime | None = None) -> str:
         win = window(w, now.date())
         if not win:
             w.meta["problem"] = "dates are in the past or beyond what airlines sell yet (~11 months)"
-            _write(p, post, w)
+            write_results(p, post, w)
             continue
         stamp = now.isoformat(timespec="seconds")
         for kind in due(w, now, every):
@@ -298,7 +342,7 @@ def run(agent, now: dt.datetime | None = None) -> str:
                         sent.append(ppl.send(agent.s, folks, w.owner, f"fly · {w.title}",
                                              alert_text(w, "award", b["pp"], describe_award(b))))
                         w.meta["alerted_pp"] = b["pp"]
-                elif kind == "cash" and has_serp:
+                elif kind == "cash" and has_serp and not live:
                     used_me = usage["people"].get(w.owner, 0)
                     if usage["total"] >= cap or (person and used_me >= person.searches_per_month):
                         continue
@@ -320,7 +364,7 @@ def run(agent, now: dt.datetime | None = None) -> str:
                 w.meta["problem"] = f"cash check postponed: {e}"
             except Exception as e:  # noqa: BLE001 - one watch must not stop the others
                 w.meta["problem"] = f"{kind} check failed: {type(e).__name__}"
-        _write(p, post, w)
+        write_results(p, post, w)
     _set_state("watch_usage", usage)
-    return (f"watches: {len(done)} checks ({', '.join(done[:6])}{'…' if len(done) > 6 else ''}); "
+    return (f"{first}watches: {len(done)} checks ({', '.join(done[:6])}{'…' if len(done) > 6 else ''}); "
             f"cash searches this month {usage['total']}/{cap}" + (f"; alerts: {'; '.join(sent)}" if sent else ""))

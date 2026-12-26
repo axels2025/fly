@@ -34,35 +34,37 @@ def key(item):
 
 def rotation(prefs, cfg, day):
     """Order each pool by expected coverage. Rotate equally good gaps across destinations."""
-    ports = cfg["gateways"]
+    ports, home = cfg["gateways"], prefs.get("home", ["MEL"])[0]
+    if not ports:
+        return
     spans = sorted(
         gaps(prefs),
         key=lambda t: ((dt.date.fromisoformat(t[1][0]) - dt.date.fromisoformat(t[1][1])).days, abs(t[0] - 163)),
     )
     if not spans:
         return
-    yield "deals", {"kind": "deals", "route": "MEL,SYD"}
+    yield "deals", {"kind": "deals", "route": "MEL,SYD" if home == "MEL" else home}
     for i, (days, win) in enumerate(spans):
         for j in range(len(ports)):
             port = ports[(i + j) % len(ports)]
-            yield "grid", {"kind": "rt", "route": f"MEL-{port}", "days": days, "window": win}
+            yield "grid", {"kind": "rt", "route": f"{home}-{port}", "days": days, "window": win}
     for port in ports:
-        yield "one", {"kind": "back", "route": f"{port}-MEL"}
-        yield "one", {"kind": "out", "route": f"MEL-{port}"}
+        yield "one", {"kind": "back", "route": f"{port}-{home}"}
+        yield "one", {"kind": "out", "route": f"{home}-{port}"}
     days, win = spans[day % len(spans)]
     for i, port in enumerate(ports):
         yield (
             "other",
             {
                 "kind": "jaw",
-                "route": f"MEL-{port}",
+                "route": f"{home}-{port}",
                 "jaw": ports[(i + 1) % len(ports)],
                 "days": days,
                 "window": win,
             },
         )
     for kind in ("eco", "pe"):
-        yield "other", {"kind": kind, "route": "MEL-FRA"}
+        yield "other", {"kind": kind, "route": "MEL-FRA" if home == "MEL" and "FRA" in ports else f"{home}-{ports[0]}"}
     for route in cfg["alternates"]:
         yield "other", {"kind": "rt", "route": route, "days": days, "window": win}
 
@@ -111,7 +113,7 @@ def warnings(health, now):
         if row["status"] not in ("priced", "empty") and row["failures"] >= 2:
             yield f"{ident} · {row['failures']} {row['status']} checks · last price {row.get('priced', 'never')}"
         elif (
-            ident.startswith(("out:MEL-", "back:"))
+            ident.startswith(("out:", "back:"))
             and row.get("priced", "") < (now - dt.timedelta(days=7)).isoformat()
         ):
             yield f"{ident} · no price in 7 days"

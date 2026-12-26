@@ -22,11 +22,11 @@ th{color:var(--ink2);font-weight:500}.num{text-align:right;font-variant-numeric:
 ul{margin:0;padding-left:20px}li{margin:4px 0}code{font-size:13px;word-break:break-all}summary{cursor:pointer;color:var(--ink2);font-size:14px}
 button,.btn{font:inherit;font-size:15px;min-height:40px;padding:8px 14px;border-radius:8px;border:1px solid var(--s1);background:var(--s1);color:var(--on);
 cursor:pointer;text-decoration:none;display:inline-block;text-align:center}button:hover,.btn:hover{filter:brightness(1.08)}button:disabled{opacity:.55;cursor:default}
-button.ghost{background:transparent;color:var(--s1);border-color:var(--line)}button.quiet{background:transparent;border-color:transparent;color:var(--ink2);padding:8px}
+button.ghost,.btn.ghost{background:transparent;color:var(--s1);border-color:var(--line)}button.quiet{background:transparent;border-color:transparent;color:var(--ink2);padding:8px}
 button.ghost[aria-pressed=true]{background:var(--soft)}
-input,select{font:inherit;min-height:40px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+input,select,textarea{font:inherit;min-height:40px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
 .nav{display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin-bottom:18px;font-size:15px}.nav a{text-decoration:none;color:var(--ink2)}
-.nav a[aria-current]{color:var(--ink);font-weight:600}.nav span{margin-left:auto}
+.nav a[aria-current]{color:var(--ink);font-weight:600}
 .top{margin-bottom:20px}.top p{color:var(--ink2);margin:6px 0 0;max-width:70ch}
 .scale{position:relative;height:12px;border-radius:6px;background:var(--soft);margin:22px 0 44px}
 .scale i{position:absolute;top:0;height:12px}.scale .ok{left:0;background:var(--good);border-radius:6px 0 0 6px}
@@ -60,11 +60,15 @@ details{margin-top:10px}.flights{margin:8px 0}.flights td,.flights th{padding:5p
 .big{font-size:22px;font-weight:600}.big small{font-size:13px;color:var(--ink2);font-weight:400}
 .meter{height:8px;border-radius:4px;background:var(--wait);overflow:hidden;margin:4px 0 12px}.meter i{display:block;height:100%;background:var(--s1)}
 .todo{margin:4px 0;font-size:15px}.todo.done{color:var(--ink2);text-decoration:line-through}
+.tripcard h2{margin-bottom:4px}.tripcard p{margin:0 0 4px}.tripcard b{font-size:20px}.good{color:var(--good)}h2.gap{margin:26px 0 10px}
+.tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.nav .me{margin-left:auto}textarea{width:100%;field-sizing:content;resize:vertical;line-height:1.5}fieldset small{display:block}h1+form.grid{margin-top:14px}form.grid+.small,table+.small{margin-top:14px}.tools{margin-top:12px!important}.tools form{margin:0}code.link{display:block;overflow-wrap:anywhere;user-select:all;padding:10px;background:var(--soft);border-radius:8px}
+fieldset{border:0;padding:0;margin:0;min-width:0;font-size:14px;color:var(--ink2)}legend{padding:0;margin-bottom:4px}.pair input{display:inline-block;margin:0 6px 6px 0}form.grid h3.wide{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}form.grid{align-items:start}
+form.grid small{color:var(--ink2);font-size:13px}fieldset .chk{display:inline-flex;margin-right:16px}
 .flash{background:var(--card);border:1px solid var(--s1);padding:10px 14px;border-radius:8px}
 form.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;border-spacing:0;width:100%}label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--ink2)}
 form.inline{display:inline}.chk{flex-direction:row;align-items:center}.chk input{min-height:0}.wide{grid-column:1/-1}
 @media (max-width:860px){.fare{grid-template-columns:minmax(0,1fr);gap:14px}.price{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px}.price b{width:auto}.price .gap{margin:0}}
-@media (max-width:560px){main{padding:14px 12px 50px}.nav{gap:6px 15px;font-size:14px}.nav span{display:none}.nav a:last-child{margin-left:auto}h1{font-size:22px}section,.fare{padding:14px}.filters{display:grid;grid-template-columns:1fr 1fr}.filters label:not(.chk){flex-direction:column;align-items:stretch;gap:3px}.filters .chk{grid-column:1/-1}.scale .t{left:0!important;transform:none}
+@media (max-width:560px){main{padding:14px 12px 50px}.nav{gap:6px 15px;font-size:14px}h1{font-size:22px}section,.fare{padding:14px}.filters{display:grid;grid-template-columns:1fr 1fr}.filters label:not(.chk){flex-direction:column;align-items:stretch;gap:3px}.filters .chk{grid-column:1/-1}.scale .t{left:0!important;transform:none}
 .dir{grid-template-columns:1fr auto 1fr}.dir .bar{grid-column:1/-1;grid-row:2}.dir .ends:nth-of-type(2){grid-column:3;grid-row:1;text-align:right}.dir .dur{grid-column:2;grid-row:1}
 .flights td:nth-child(4){display:none}}
 @media (prefers-reduced-motion:no-preference){.fare{transition:opacity .2s}}
@@ -72,7 +76,8 @@ form.inline{display:inline}.chk{flex-direction:row;align-items:center}.chk input
 
 JS = r"""
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
-const D=JSON.parse($('#data').textContent),token=document.body.dataset.csrf||'';
+const D=JSON.parse($('#data').textContent),token=document.body.dataset.csrf||'',trip=document.body.dataset.trip||'main';
+const here=location.pathname+location.search;
 const el=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);e.append(...k);return e};
 const money=v=>'A$'+Math.round(v).toLocaleString('en-AU');
 const nice=s=>new Date(s+'T12:00').toLocaleDateString('en-AU',{weekday:'short',day:'numeric',month:'short'});
@@ -94,35 +99,36 @@ const ok=(!F.wide.checked||f.dataset.narrow==='0')&&(!F.from.value||f.dataset.fr
 if(ok)n++;f.hidden=!ok||(!every&&n>8);if(!f.hidden)shown++});F.all.hidden=n<=8||every;F.all.textContent='Show all '+n;$('#none').hidden=n>0}
 F.from.onchange=F.kind.onchange=F.sort.onchange=F.wide.onchange=()=>{every=false;filter()};F.all.onclick=()=>{every=true;filter()};filter();
 // actions
-async function post(url,data){const r=await fetch(url,{method:'POST',body:new URLSearchParams({...data,csrf:token})});
+async function post(url,data){const r=await fetch(url,{method:'POST',body:new URLSearchParams({...data,trip,csrf:token})});
 if(!(r.headers.get('content-type')||'').includes('json'))throw new Error('Your session expired. Reload the page.');
 const j=await r.json();if(!r.ok)throw new Error(j.text);return j}
-async function check(key,btn,say){btn.disabled=true;say.textContent='Checking with the sellers. This takes up to a minute.';
-try{await post('/fares/check',{key});for(let i=0;i<80;i++){await new Promise(r=>setTimeout(r,2500));
-const r=await fetch('/fares/job?key='+encodeURIComponent(key));if(!r.ok)throw new Error('Lost the connection. Reload the page.');const j=await r.json();
-if(!j.busy){say.textContent=j.text+' ';say.append(el('a',{href:'/',textContent:'Refresh the list'}));return}}
+async function check(key,btn,say,url='/fares/check'){btn.disabled=true;say.textContent=key==='search'?'Searching. This takes up to two minutes.':'Checking with the sellers. This takes up to a minute.';
+try{await post(url,{key});for(let i=0;i<80;i++){await new Promise(r=>setTimeout(r,2500));
+const r=await fetch('/fares/job?trip='+encodeURIComponent(trip)+'&key='+encodeURIComponent(key));if(!r.ok)throw new Error('Lost the connection. Reload the page.');const j=await r.json();
+if(!j.busy){say.textContent=j.text+' ';say.append(el('a',{href:here,textContent:'Refresh the list'}));return}}
 say.textContent='Still waiting. Reload the page in a few minutes.'}catch(e){say.textContent=e.message}finally{btn.disabled=false}}
+const go=$('#go');if(go)go.onclick=()=>check('search',go,$('#said'),'/fares/search');
 if(!token)$$('.act').forEach(b=>b.hidden=true);
 $$('.act').forEach(b=>b.onclick=async()=>{const f=b.closest('.fare'),say=$('.say',f),key=f.dataset.key;
 if(b.dataset.do==='check')return check(key,b,say);
 try{const r=await post('/fares/mark',{key,mark:b.dataset.do});say.textContent=r.text;
 f.dataset.mark=b.dataset.do;if(b.dataset.do==='star'||b.getAttribute('aria-pressed')==='true'){const on=b.dataset.do==='star';b.dataset.do=on?'':'star';b.textContent=on?'★ Saved':'☆ Save';b.setAttribute('aria-pressed',on)}
-else{f.replaceChildren(el('p',{className:'muted',textContent:r.text+' '},el('a',{href:'/',textContent:'Refresh the list'})));}}catch(e){say.textContent=e.message}});
+else{f.replaceChildren(el('p',{className:'muted',textContent:r.text+' '},el('a',{href:here,textContent:'Refresh the list'})));}}catch(e){say.textContent=e.message}});
 // a page left open catches up when you come back to it
 const born=Date.now();document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-born>6e5)location.reload()});
 // day grid
 const G=$('#days'),to=$('#d-to'),picks=$('#picks');let chosen=null;
-const band=v=>{const t=D.target;return v<=t?1:v<=t+1000?2:v<=t+2000?3:v<=t+3000?4:v<=t+5000?5:6};
+const band=v=>{const t=D.target,s=D.step;return v<=t?1:v<=t+s?2:v<=t+2*s?3:v<=t+3*s?4:v<=t+5*s?5:6};
 function grid(){const rows=D.days.filter(r=>!to.value||r[0].slice(4)===to.value),best={},from=new Set;
 for(const r of rows){const k=r[0].slice(0,3)+r[1];from.add(r[0].slice(0,3));if(!best[k]||r[3]<best[k][3])best[k]=r}
 const head=el('tr',{},el('th'));D.dates.forEach(d=>{const x=new Date(d+'T12:00');head.append(el('th',{scope:'col',textContent:x.getDate(),title:nice(d)}))});
 const months=el('tr',{},el('th'));let run=null;D.dates.forEach(d=>{const m=new Date(d+'T12:00').toLocaleDateString('en-AU',{month:'long'});if(run&&run.textContent===m)run.colSpan++;else months.append(run=el('th',{textContent:m,colSpan:1}))});
 G.replaceChildren(months,head);D.from.filter(c=>from.has(c)).forEach(c=>{const tr=el('tr',{},el('th',{scope:'row',textContent:city(c)}));
 D.dates.forEach(d=>{const r=best[c+d],td=el('td');if(r){const b=el('button',{className:'cell b'+band(r[3])+(r[4]?' real':''),textContent:(r[3]/1000).toFixed(1),
-title:`${city(c)} to ${city(r[0].slice(4))}, ${nice(r[1])} to ${nice(r[2])}: ${money(r[3])} per person, ${r[4]?'real fare':'listed price, not checked'}`});
+title:`${city(c)} to ${city(r[0].slice(4))}, ${nice(r[1])}${r[2]?' to '+nice(r[2]):' one way'}: ${money(r[3])} per person, ${r[4]?'real fare':'listed price, not checked'}`});
 b.setAttribute('aria-label',b.title);b.onclick=()=>{$$('.cell[aria-pressed]').forEach(x=>x.removeAttribute('aria-pressed'));b.setAttribute('aria-pressed',true);show(c,d)};td.append(b)}tr.append(td)});G.append(tr)})}
 function show(c,d){chosen=[c,d];const rows=D.days.filter(r=>r[0].startsWith(c)&&r[1]===d&&(!to.value||r[0].slice(4)===to.value)).slice(0,10);
 picks.replaceChildren(el('h3',{textContent:`${city(c)}, leaving ${nice(d)}`}),...rows.map(r=>{const key=r[0]+':'+r[1]+':'+r[2]+':',say=el('p',{className:'small say'}),b=el('button',{className:'ghost',textContent:r[4]?'Check again':'Find the real price',hidden:!token});
-say.setAttribute('role','status');b.onclick=()=>check(key,b,say);return el('div',{className:'pick'},el('b',{textContent:money(r[3])}),el('span',{textContent:`to ${city(r[0].slice(4))}, home ${nice(r[2])} · ${r[4]?'real fare':'listed, not checked'}`}),b,say)}))}
+say.setAttribute('role','status');b.onclick=()=>check(key,b,say);return el('div',{className:'pick'},el('b',{textContent:money(r[3])}),el('span',{textContent:`to ${city(r[0].slice(4))}, ${r[2]?'home '+nice(r[2]):'one way'} · ${r[4]?'real fare':'listed, not checked'}`}),b,say)}))}
 to.onchange=()=>{grid();picks.replaceChildren()};grid();
 """

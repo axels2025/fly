@@ -17,9 +17,9 @@ It runs on your own Mac. There is no hosted service: install it with your own ac
 - **An app for deciding.** Real fares as cards with flights and stops drawn to scale, a day-by-day price grid, *Check now*, and *Save*/*Hide* that steer later searches and messages. Telegram: `/trips`, `/check 1`, `/save 1`.
 - **Points sales.** Tracks every program's normal and sale price per 1,000 points, purchase limits and past sales. It sends one alert when a sale is unusually good, including the best trip that sale would buy.
 - **Best case.** Shows what the same seats would cost if every program were at its best-ever sale price: a realistic floor for your target.
-- **Searches for anyone ("watches").** Any route, one way or return, dates, stay length, cabin (economy, premium economy, business, first), number of travellers and a price limit. fly checks points every 2 days and cash fares within a monthly allowance, and messages the owner when a price at or below their limit is lower than before.
+- **Searches for anyone ("watches").** Any route, one way or return, dates, stay length, cabin (economy, premium economy, business, first), number of travellers and a price limit. Family trips get the same real-fare search as the main trip, taking turns with it. fly checks points every 2 days, and messages the owner when a price at or below their limit is lower than before.
 - **Messages.** Telegram (family just tap an invite link), email, ntfy or Pushover. Family can also set up searches by chatting with the bot (`/new`, `/list`, `/pause`…).
-- **Web app.** Dashboard (health, sales, best trips, cash trend, award space, program prices, to-do), **Searches**, **People** and **Trip settings**, on your home network. Family can use it from elsewhere through Cloudflare Access ([docs/cloudflare.md](docs/cloudflare.md)).
+- **Web app.** Dashboard (health, sales, best trips, cash trend, award space, program prices, to-do), **All trips**, **Family** and **Trip settings**, on your home network. Everyone has their own passcode and sees their own trips and those shared with them. Family can use it from elsewhere through Cloudflare Access ([docs/cloudflare.md](docs/cloudflare.md)).
 - **Memory in Obsidian.** Everything fly knows is plain Markdown notes in a vault you can read and edit: goals, rules, programs, sources, offers, leads, a daily journal and a changelog.
 
 ## Requirements
@@ -64,15 +64,15 @@ uv run fly run --dry-run                    # one cycle without sending messages
 
 # 4. Run it in the background
 uv run fly schedule install                 # the agent, every 3 hours
-uv run fly web passcode                     # household passcode for the web app
+uv run fly web passcode                     # your passcode for the web app
 uv run fly dashboard serve                  # web app on http://<your-mac>.local:8765
 uv run fly telegram listen --install        # family can chat with the bot
 ```
 
 Then make it yours:
-- **Your trip:** edit `vault/00 Goal/*` and `vault/Strategy/Decision Rules.md`, or use the **Trip settings** page.
+- **Your trip:** edit `vault/00 Goal/*` and `vault/Strategy/Decision Rules.md`, or change everything (class, travellers, airports, dates, stops, prices) on the **Trip settings** page.
 - **Your accounts:** set `owned: true` and balances in `vault/Programs/*`.
-- **Your people:** add them on the **People** page or with `uv run fly people add "Name"`.
+- **Your people:** add them on the **Family** page, which gives you a one-time sign-in link to send them.
 
 Personal overrides go in `config/settings.local.toml`, which is never committed.
 
@@ -83,7 +83,7 @@ Personal overrides go in `config/settings.local.toml`, which is never committed.
 | `fly run` | One full cycle: awards, cash, sales, searches, planner actions, digest, dashboard (what launchd runs) |
 | `fly compare` | Replay saved data offline: no API calls, no messages |
 | `fly dashboard open` | Rebuild and open the dashboard |
-| `fly watches check` | Check family searches now |
+| `fly watches check` | Check family trips now |
 | `fly people add/list/invite` | Manage people and Telegram invite links |
 | `fly awards` / `fly cash` | Live award sweep / cash fare checks |
 | `fly research "question"` | One web-research action, results saved to the vault |
@@ -105,11 +105,11 @@ Personal overrides go in `config/settings.local.toml`, which is never committed.
 |---|---|
 | Loop and planning | `agent.py` (run cycle, LLM planner, research, digest), `llm.py` (OpenAI or Ollama, one client) |
 | Data sources | `seatsaero.py` (award seats), `serpapi.py` (Google Flights, hard monthly/daily/run budget and cache), `web.py` (RSS and headless page text), `sales.py` (sale posts as leads only), `fx.py` (currency) |
-| Deterministic maths | `evaluate.py` (journeys, bands), `market.py` (combining tickets), `funding.py` (points needed vs. purchase limits), `cashfare.py`, `sameflight.py`, `verify.py`, `itinerary.py`, `promos.py` (sales), `watches.py` (flexible searches) |
+| Deterministic maths | `evaluate.py` (journeys, bands), `market.py` (combining tickets), `funding.py` (points needed vs. purchase limits), `cashfare.py`, `sameflight.py`, `verify.py`, `itinerary.py`, `promos.py` (sales), `watches.py` and `trips.py` (family trips), `cabins.py` (classes and parties) |
 | Main trip cash search | `scan.py` and `ignav.py` (date scans, sellers), `fares.py` (best real fares, price history, saved and hidden trips), `cash.py` (sale discovery, calendar sweeps, verification), `schedule.py` (search rotation), `board.py` (whole-trip comparison) |
 | Memory | `vault.py` (Obsidian notes with YAML frontmatter; schema in `vault-template/Home.md`), `state/` (JSON caches and history, not in git) |
 | People and messages | `people.py` (profiles, invite links, per-person delivery), `notify.py` (Telegram, ntfy, Pushover, email), `telegram_bot.py` (chat commands) |
-| Web | `dashboard.py` (main page from saved data), `fareview.py` (trip cards, day grid, Check now), `appstyle.py` (style and script), `webapp.py` (pages, passcode sessions, Cloudflare Access JWT check), `settings_edit.py` (edits notes in place, keeps comments, logs to Changelog) |
+| Web | `dashboard.py` (main page from saved data), `fareview.py` (trip cards, day grid, Check now), `appstyle.py` (style and script), `webapp.py` (pages, sessions, Cloudflare Access JWT check), `accounts.py` (personal passcodes, one-time links), `forms.py` (trip fields and checks), `main_settings.py` and `settings_edit.py` (edits notes in place, keeps comments, logs to Changelog) |
 | Settings and secrets | `config.py` (`config/settings.toml` + `settings.local.toml`), `secrets.py` (macOS Keychain, `fly.<scope>`) |
 
 **Design rules:**

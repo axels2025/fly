@@ -8,6 +8,7 @@ of the bookings' own durations plus the waits between bookings, so time zones ne
 
 from __future__ import annotations
 
+import contextvars
 import datetime as dt
 import itertools
 import re
@@ -29,6 +30,21 @@ CITY = {
     "KTM": "Kathmandu", "MLE": "Malé", "BLR": "Bangalore", "MAA": "Chennai", "KWI": "Kuwait", "AMM": "Amman",
     "NBO": "Nairobi", "JNB": "Johannesburg", "SCL": "Santiago", "LAX": "Los Angeles", "SFO": "San Francisco",
     "YVR": "Vancouver", "NAN": "Nadi", "GVA": "Geneva", "ZHT": "Geneva station", "MAD": "Madrid", "BCN": "Barcelona", "LIS": "Lisbon", "ATH": "Athens", "WAW": "Warsaw", "PRG": "Prague",
+    "AVV": "Avalon", "HBA": "Hobart", "LST": "Launceston", "NTL": "Newcastle", "MCY": "Sunshine Coast", "TSV": "Townsville",
+    "WLG": "Wellington", "ZQN": "Queenstown", "PPT": "Tahiti", "NOU": "Nouméa", "RAR": "Rarotonga", "APW": "Samoa", "VLI": "Port Vila",
+    "LGW": "London Gatwick", "STN": "London Stansted", "MAN": "Manchester", "EDI": "Edinburgh", "DUB": "Dublin", "NCE": "Nice",
+    "LYS": "Lyon", "BUD": "Budapest", "KRK": "Krakow", "ARN": "Stockholm", "OSL": "Oslo", "KEF": "Reykjavik", "VCE": "Venice",
+    "NAP": "Naples", "OPO": "Porto", "AGP": "Malaga", "SAW": "Istanbul Sabiha", "NUE": "Nuremberg", "HAJ": "Hanover", "LEJ": "Leipzig",
+    "BRE": "Bremen", "DTM": "Dortmund", "FMO": "Münster", "NRN": "Weeze", "DRS": "Dresden", "FKB": "Karlsruhe", "EIN": "Eindhoven",
+    "RTM": "Rotterdam", "GRQ": "Groningen", "MST": "Maastricht", "LUX": "Luxembourg", "CRL": "Charleroi", "BSL": "Basel",
+    "CTS": "Sapporo", "FUK": "Fukuoka", "OKA": "Okinawa", "NGO": "Nagoya", "PUS": "Busan", "DAD": "Da Nang", "PNH": "Phnom Penh",
+    "SAI": "Siem Reap", "CNX": "Chiang Mai", "USM": "Koh Samui", "LGK": "Langkawi", "PEN": "Penang", "CEB": "Cebu", "DMK": "Bangkok Don Mueang",
+    "MFM": "Macau", "LOP": "Lombok", "SUB": "Surabaya", "HYD": "Hyderabad", "CCU": "Kolkata", "GOI": "Goa", "DWC": "Dubai World Central",
+    "SHJ": "Sharjah", "DMM": "Dammam", "TLV": "Tel Aviv", "CPT": "Cape Town", "MRU": "Mauritius", "RUN": "Réunion", "CMN": "Casablanca",
+    "JFK": "New York", "EWR": "New York Newark", "BOS": "Boston", "IAD": "Washington", "ORD": "Chicago", "DFW": "Dallas", "IAH": "Houston",
+    "MIA": "Miami", "MCO": "Orlando", "SEA": "Seattle", "LAS": "Las Vegas", "SAN": "San Diego", "HNL": "Honolulu", "OGG": "Maui",
+    "YYZ": "Toronto", "YUL": "Montreal", "YYC": "Calgary", "MEX": "Mexico City", "CUN": "Cancún", "GRU": "São Paulo", "GIG": "Rio de Janeiro",
+    "EZE": "Buenos Aires", "LIM": "Lima", "BOG": "Bogotá",
 }
 # single-aisle jets: on a long flight the "business" seat is often a recliner, not a flat bed
 NARROWBODY = re.compile(r"\b(737|7M8|A?3(19|20|21)(neo)?|A220|E1[79]\d|E2|CRJ|Embraer|Airbus A3(19|20|21))", re.IGNORECASE)
@@ -43,7 +59,10 @@ STOPS = {
     "min_stopover_hours": 24,
     "max_stopover_hours": 48,
     "stopover_airports": ["BKK", "DMK", "SIN", "HAN", "DOH", "DXB", "DWC", "SHJ", "AUH", "MCT", "BAH", "KWI",
-                          "RUH", "JED", "DMM", "AMM"],
+                          "RUH", "JED", "DMM", "AMM"],  # ["ANY"] = every city, [] = none
+    "max_stops": 2,  # per direction; 0 = direct flights only
+    "max_journey_hours": None,  # longest travel time per direction, city stopovers not counted
+    "avoid_airlines": [],  # two-letter codes, e.g. ["MU"]
 }
 
 
@@ -52,27 +71,45 @@ def stop_rules(rules: dict | None) -> dict:
 
 
 def stop_problem(flights: list[dict], rules: dict | None = None) -> str | None:
-    """Why the stops in one direction are not acceptable, or None. Unknown times count as a problem."""
+    """Why the flights in one direction are not acceptable, or None. Unknown times count as a problem."""
     r = stop_rules(rules)
+    if len(flights) - 1 > int(r["max_stops"]):
+        n = len(flights) - 1
+        return f"{n} stop{'s' if n > 1 else ''} on the way"
+    avoid = {str(x).upper() for x in r["avoid_airlines"] or []}
+    for f in flights if avoid else []:
+        code = str(f.get("flight") or f.get("no") or "").strip().upper()[:2]
+        if code in avoid:
+            return f"flies with {f.get('airline') or code}"
+    moving = 0
     for a, b in itertools.pairwise(flights):
         m, where = _gap(a, b), city(a.get("to"))
         if m is None:
             return f"unknown connection time in {where}"
         if m < 0:
             return f"doesn't connect in {where}"
+        moving += m if m < r["min_stopover_hours"] * 60 else 0
         if m <= r["max_wait_hours"] * 60:
             continue
         if m < r["min_stopover_hours"] * 60:
             return f"{hours(m)} wait in {where}"
         if m > r["max_stopover_hours"] * 60:
             return f"{hours(m)} stop in {where}"
-        if a.get("to") not in r["stopover_airports"]:
+        if a.get("to") not in (r["stopover_airports"] or []) and "ANY" not in (r["stopover_airports"] or []):
             return f"{hours(m)} stop in {where}, not a stopover city"
+    longest = r["max_journey_hours"]
+    if longest:
+        flying = [f.get("minutes") or f.get("min") for f in flights]
+        if all(flying) and sum(flying) + moving > float(longest) * 60:
+            return f"{hours(sum(flying) + moving)} journey"
     return None
 
 
 def directions(flights: list[dict], stay_days: int = 5) -> list[list[dict]]:
-    """Split a return itinerary at the stay in Europe (any gap of 5+ days)."""
+    """Split a return itinerary at the turnaround: by the direction stored with each flight, or, for fares stored
+    before that existed, at any gap of 5+ days."""
+    if flights and all("leg" in f for f in flights):
+        return [list(g) for _, g in itertools.groupby(flights, key=lambda f: f["leg"])]
     parts: list[list[dict]] = []
     for f in flights:
         gap = _gap(parts[-1][-1], f) if parts else None
@@ -83,12 +120,57 @@ def directions(flights: list[dict], stay_days: int = 5) -> list[list[dict]]:
 
 
 HOME = ("MEL", "AVV")
+_home = contextvars.ContextVar("home", default=HOME)
+
+
+def home() -> tuple:
+    """Airports that need no feeder flight for the trip being worked on, the main one first."""
+    return _home.get()
+
+
+class home_is:
+    """with home_is(["SYD"]): everything inside treats Sydney as home. Per thread, so requests don't mix."""
+
+    def __init__(self, airports):
+        self.airports = tuple(airports or ()) or HOME
+
+    def __enter__(self):
+        self.token = _home.set(self.airports)
+
+    def __exit__(self, *_):
+        _home.reset(self.token)
+
+
+def set_home(airports) -> None:
+    _home.set(tuple(airports or ()) or HOME)
 
 
 def own_flight(*airports: str) -> str:
     """Reminder that getting between home and another departure airport isn't in the price. Empty from home."""
-    away = [city(a) for a in dict.fromkeys(airports) if a not in HOME]
-    return f" · plus your own flights {city(HOME[0])}–{' and '.join(away)}" if away else ""
+    away = [city(a) for a in dict.fromkeys(airports) if a not in home()]
+    return f" · plus your own flights {city(home()[0])}–{' and '.join(away)}" if away else ""
+
+
+EUROPE = {
+    "FRA", "MUC", "DUS", "HAM", "BER", "CGN", "STR", "NUE", "HAJ", "LEJ", "BRE", "DTM", "FMO", "NRN", "DRS",
+    "FKB", "AMS", "EIN", "RTM", "GRQ", "MST", "CDG", "ORY", "NCE", "LYS", "BRU", "CRL", "LUX", "LHR", "LGW",
+    "STN", "MAN", "EDI", "DUB", "ZRH", "GVA", "BSL", "VIE", "BUD", "PRG", "WAW", "KRK", "HEL", "CPH", "ARN",
+    "OSL", "FCO", "MXP", "VCE", "NAP", "MAD", "BCN", "LIS", "OPO", "ATH", "IST", "SAW",
+}
+AUSTRALIA = {
+    "MEL", "AVV", "SYD", "CBR", "ADL", "BNE", "OOL", "PER", "CNS", "DRW", "HBA", "AKL", "WLG", "CHC", "ZQN",
+}
+
+
+def region(codes) -> str:
+    """A short name for a set of airports: a region if they are all in one, else the first few cities."""
+    codes = list(codes)
+    if len(codes) > 3 and set(codes) <= EUROPE:
+        return "Europe"
+    if len(codes) > 3 and set(codes) <= AUSTRALIA:
+        return "Australia"
+    names = list(dict.fromkeys(city(c) for c in codes))
+    return ", ".join(names[:4]) + (f" and {len(names) - 4} more" if len(names) > 4 else "")
 
 
 def comfort_rules(rules: dict | None) -> dict:

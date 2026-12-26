@@ -14,7 +14,7 @@ def test_discount_is_against_the_same_flights():
 
 def test_fallback_says_it_is_rough():
     t = sameflight.discount_text(4750, None, RULES, directions=2)
-    assert t.startswith("≈50% below a typical business return (A$9,500") and "rough guide" in t
+    assert t.startswith("≈50% below a typical return (A$9,500") and "rough guide" in t
 
 
 def test_codes_and_combine():

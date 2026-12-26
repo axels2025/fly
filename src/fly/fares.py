@@ -4,12 +4,13 @@ import datetime as dt
 import re
 from urllib.parse import parse_qs, urlparse
 
-from . import itinerary
-from .cashfare import BUSINESS, in_window, stay_days
+from . import cabins, itinerary
+from .cashfare import in_window, stay_days
 
 LONG = 180  # minutes; economy is tolerated on shorter feeder flights only
 BUSINESS_CLASSES = set("JCDIZ")
 BUSINESS_AT = {"WY": {"P"}}  # letters that mean business at one airline and premium economy at others
+FIRST_CLASSES = set("FA")
 OTHER_CLASSES = set("YBMHKLQVSWNT")
 
 
@@ -18,7 +19,7 @@ def key(route, out, back=None, jaw=None):
 
 
 def allowed(route, agent):
-    """Return trips start in Australia and turn around in Europe. Anything else (e.g. from Asia) is never searched."""
+    """Trips start at a departure airport of this trip and turn around at one of its destinations."""
     o, d = route.split("-")
     return o in agent.au_airports() and d in agent.europe_airports()
 
@@ -30,7 +31,7 @@ def landed(route, total, prefs, back=True, jaw=None):
     ground = pos.get(o, 0) + pos.get(d, 0)
     if back:
         ground += pos.get(o, 0) + pos.get(jaw or d, 0)
-    return round(total / 2 + ground, 2)
+    return round(total / prefs.get("pax", 2) + ground, 2)
 
 
 def link_codes(url, name, n):
@@ -39,11 +40,24 @@ def link_codes(url, name, n):
     return codes if len(codes) == n and all(re.fullmatch(r"[A-Z0-9/]+", c) for c in codes) else []
 
 
-def cabin(segments, url=None):
-    """"business" with evidence for every long flight, "mixed" when one is known not to be, else "unknown".
+def letters_say(letter, air, want):
+    """What a booking letter proves about the wanted cabin. Premium economy letters differ too much between airlines."""
+    if want == "first":
+        return want if letter in FIRST_CLASSES else "mixed" if letter in BUSINESS_CLASSES | OTHER_CLASSES else "unknown"
+    if want == "premium":
+        return want if letter in FIRST_CLASSES | BUSINESS_CLASSES else "unknown"
+    if letter in BUSINESS_CLASSES | BUSINESS_AT.get(air, set()):
+        return want
+    return "mixed" if letter in OTHER_CLASSES else "unknown"
+
+
+def cabin(segments, url=None, want="business"):
+    """The wanted cabin with evidence for every long flight, "mixed" when one is known not to be, else "unknown".
 
     Evidence is the cabin Google Flights states per flight, or the booking letters in the seller's link. A search for
     business is no evidence: Oman Air sells fares with economy between Australia and Asia, marked MX in the fare code."""
+    if want == "economy":
+        return want if segments else "unknown"  # nothing is worse than economy, so there is nothing to prove
     letters = link_codes(url, "BookingCodes", len(segments))
     stated = [str(s.get("cabin") or "").strip().lower() for s in segments]
     if not all(stated) and any("MX" in c for c in link_codes(url, "FareBasisCodes", len(segments))):
@@ -52,19 +66,18 @@ def cabin(segments, url=None):
     for i, s in enumerate(segments):
         air = str(s.get("flight") or "").split(" ")[0]
         if stated[i]:
-            kind = "business" if stated[i] in BUSINESS else "mixed"
-        elif letters and letters[i] in BUSINESS_CLASSES | BUSINESS_AT.get(air, set()):
-            kind = "business"
+            kind = want if (cabins.rank(stated[i]) or 0) >= cabins.ORDER.index(want) else "mixed"
         else:
-            kind = "mixed" if letters and letters[i] in OTHER_CLASSES else "unknown"
-        if kind != "business" and s.get("minutes") and s["minutes"] <= LONG:
+            kind = letters_say(letters[i], air, want) if letters else "unknown"
+        if kind != want and s.get("minutes") and s["minutes"] <= LONG:
             continue
         seen.append(kind)
-    return "mixed" if "mixed" in seen else "unknown" if "unknown" in seen or not seen else "business"
+    return "mixed" if "mixed" in seen else "unknown" if "unknown" in seen or not seen else want
 
 
 def proven(f):
-    return cabin(f["segments"], f.get("buy_url")) == "business"
+    want = f.get("cabin", "business")
+    return cabin(f["segments"], f.get("buy_url"), want) == want
 
 
 def problem(segments, prefs, back, rules=None):
@@ -79,7 +92,7 @@ def problem(segments, prefs, back, rules=None):
     if back:
         stay = stay_days(parts[0][-1]["arr"], back)
         if not prefs["min_stay"] <= stay <= prefs["max_stay"]:
-            return f"{stay} days in Europe"
+            return f"{stay} days there"
     return None
 
 
@@ -113,6 +126,8 @@ def upsert(book, prefs, route, out, back, total, segments, source, by, now, jaw=
         "jaw": jaw,
         "total": total,
         "landed_pp": pp,
+        "cabin": prefs.get("cabin", "business"),
+        "pax": prefs.get("pax", 2),
         "low_pp": min(pp, old.get("low_pp", pp)),
         "history": note_price(old, pp, now),
         "segments": segments,
@@ -143,7 +158,9 @@ def ranked(book, prefs, rules=None, returns=True, hidden=()):
         and (not returns or not in_window(f["out"], prefs["out_window"]))
         and (not returns or not in_window(f["back"], prefs["back_window"]))
         and not problem(f["segments"], prefs, f["back"], rules)
-        and cabin(f["segments"], f.get("buy_url")) != "mixed"
+        and f.get("cabin", "business") == prefs.get("cabin", "business")
+        and f.get("pax", 2) == prefs.get("pax", 2)
+        and cabin(f["segments"], f.get("buy_url"), f.get("cabin", "business")) != "mixed"
     ]
     # Airport costs may have changed since a fare was stored.
     fits = [{**f, "landed_pp": landed(f["route"], f["total"], prefs, bool(f["back"]), f.get("jaw"))} for f in fits]
@@ -164,7 +181,7 @@ def describe(f, dates=True):
 def sold_by(f):
     """Who sells it, with a link to that exact trip, and what is still unconfirmed."""
     out = f" · sold by [{f['seller']}]({f['buy_url']})" if f.get("seller") else ""
-    return out + ("" if proven(f) else " · ⚠️ business not confirmed on every flight")
+    return out + ("" if proven(f) else f" · ⚠️ {cabins.name(f.get('cabin', 'business'))} not confirmed on every flight")
 
 
 def prune(book, limit=300, keep=()):

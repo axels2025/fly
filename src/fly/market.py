@@ -8,7 +8,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 
-from . import funding, itinerary
+from . import cabins, funding, itinerary
 from .cash import recent
 from .cashfare import in_window, mixed_cabin, stay_days
 
@@ -37,14 +37,15 @@ class Ticket:
 @dataclass(frozen=True)
 class Result:
     tickets: tuple[Ticket, ...]
-    cash: float  # both travellers
+    cash: float  # all travellers together
     value: float
     notes: tuple[str, ...]
     valid: bool
     stay: int | None
     deadline: str
     estimate: bool = False  # only the points purchase is unconfirmed
-    feeder: str = ""  # reminder about unpriced flights within Australia
+    feeder: str = ""  # reminder about unpriced flights to the departure city
+    pax: int = 2
 
     @property
     def total(self):
@@ -71,18 +72,18 @@ class Result:
             parts.append(f"{t.origin}–{t.dest} {t.dep[:10]}{ret} {t.flights} {t.program}".strip())
         expiry = f" · deadline {self.deadline}" if self.deadline else ""
         return (
-            f"{self.kind} · A${self.total / 2:,.2f} pp · A${self.total:,.2f} for two · "
+            f"{self.kind} · A${self.total / self.pax:,.2f} pp · A${self.total:,.2f} for {cabins.party(self.pax)} · "
             f"cash A${self.cash:,.2f}, points used valued at A${self.value:,.2f}{expiry}\n" + " + ".join(parts)
             + (f" · {self.feeder}" if self.feeder else "")
         )
 
 
-def cash_tickets(records, hours, rules=None):
+def cash_tickets(records, hours, rules=None, want="business", pax=2):
     for f in records:
-        if not f.get("verified") or f["pax"] != 2 or not recent(f["observed_at"], hours):
+        if not f.get("verified") or f["pax"] != pax or not recent(f["observed_at"], hours):
             continue
         segs = f["segments"]
-        if not segs or mixed_cabin(segs) or f["total_aud"] <= 0:
+        if not segs or mixed_cabin(segs, want) or f["total_aud"] <= 0:
             continue
         if any(itinerary.stop_problem(p, rules) for p in itinerary.directions(segs)):
             continue
@@ -105,7 +106,7 @@ def cash_tickets(records, hours, rules=None):
             d,
             segs[0]["dep"],
             arrival,
-            f["total_aud"] / 2,
+            f["total_aud"] / pax,
             f["source"],
             f["observed_at"],
             " ".join(s["flight"] for s in segs),
@@ -118,13 +119,13 @@ def cash_tickets(records, hours, rules=None):
         )
 
 
-def manual_tickets(quotes, hours, today):
+def manual_tickets(quotes, hours, today, pax=2):
     """Time-limited seller confirmations, including companion, through-stopover and upgrade quotes."""
     for q in quotes:
         if not (
             q.get("confirmed")
             and q.get("business_all_long_legs")
-            and q.get("pax") == 2
+            and q.get("pax") == pax
             and q.get("source", "").startswith("https://")
             and q.get("until", "") >= today
             and q.get("total_aud", 0) > 0
@@ -140,7 +141,7 @@ def manual_tickets(quotes, hours, today):
             q["dest"],
             q["dep"],
             q["arr"],
-            q["total_aud"] / 2,
+            q["total_aud"] / pax,
             q["source"],
             q["observed"],
             q["flights"],
@@ -153,7 +154,7 @@ def manual_tickets(quotes, hours, today):
         )
 
 
-def award_tickets(candidates, details, hours, now, rules=None):
+def award_tickets(candidates, details, hours, now, rules=None, pax=2):
     """Only dated, flight-specific options can graduate from the estimates note."""
     for c in candidates:
         det = details.get(c.award_id, {})
@@ -166,7 +167,7 @@ def award_tickets(candidates, details, hours, now, rules=None):
             fl = opt["flights"]
             if (
                 not fl
-                or opt.get("seats", 0) < 2
+                or opt.get("seats", 0) < pax
                 or not opt.get("points")
                 or opt.get("mixed")
                 or opt.get("aud") is None
@@ -196,7 +197,8 @@ def award_tickets(candidates, details, hours, now, rules=None):
 
 
 def compare(tickets, prefs, accounts, au, eu, today, target=5000):
-    """Return tickets, and pairs of one-ways. Each direction is a single booking between Australia and Europe."""
+    """Return tickets, and pairs of one-ways. Each direction is a single booking, never split on the way."""
+    pax = prefs.get("pax", 2)
     outs, backs, returns = [], [], []
     for t in tickets:
         if t.deadline and t.deadline < today or t.cash < 0 or t.points < 0 or bool(t.points) != bool(t.program):
@@ -211,7 +213,7 @@ def compare(tickets, prefs, accounts, au, eu, today, target=5000):
 
     @lru_cache(maxsize=8192)
     def quote(prog, amount, rate):
-        return funding.fund(prog, amount, accounts.get(prog, []), rate, today)
+        return funding.fund(prog, amount, accounts.get(prog, []), rate, today, pax)
 
     def price(parts, stay, position):
         need = defaultdict(int)
@@ -219,7 +221,7 @@ def compare(tickets, prefs, accounts, au, eu, today, target=5000):
         notes = []
         valid = funded = True
         deadlines = [t.deadline for t in parts if t.deadline]
-        paid = 2 * (sum(t.cash for t in parts) + position)
+        paid = pax * (sum(t.cash for t in parts) + position)
         value = 0
         if position:
             notes.append(f"Positioning estimate A${position:,.0f} pp included")
@@ -228,7 +230,7 @@ def compare(tickets, prefs, accounts, au, eu, today, target=5000):
                 notes.append(t.warning)
                 valid = False
             if t.program:
-                need[t.program] += 2 * t.points
+                need[t.program] += pax * t.points
                 rates[t.program] = t.rate
         costs = {prog: quote(prog, n, rates[prog]) for prog, n in need.items()}
         for c in costs.values():
@@ -240,7 +242,7 @@ def compare(tickets, prefs, accounts, au, eu, today, target=5000):
                 deadlines.append(c.deadline)
         for prog, n in need.items():
             c = costs[prog]
-            space = 2 * (target if stay else target / 2) - paid - value + c.cash + c.value
+            space = pax * (target if stay else target / 2) - paid - value + c.cash + c.value
             if space < 0:
                 notes.append(f"{prog} · other costs already exceed the target by A${-space:,.2f}")
                 continue
@@ -248,7 +250,7 @@ def compare(tickets, prefs, accounts, au, eu, today, target=5000):
                 f"{prog} budget A${space:,.2f} for {n:,} points · ceiling A${max(0, space) * 1000 / n:.2f}/1,000 before rounding"
             )
         return Result(parts, round(paid, 2), round(value, 2), tuple(notes), valid and funded, stay, min(deadlines, default=""), valid and not funded,
-                      itinerary.own_flight(*[x for p in parts for x in (p.origin, p.dest) if x in au]).removeprefix(" · "))
+                      itinerary.own_flight(*[x for p in parts for x in (p.origin, p.dest) if x in au]).removeprefix(" · "), pax)
 
     for t in returns:
         stay = stay_days(t.arr, t.back)

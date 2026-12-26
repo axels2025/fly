@@ -19,9 +19,9 @@ MONTHS = {m.lower(): i for i, m in enumerate(calendar.month_name) if m} | {
 CABIN_WORDS = {"economy": "economy", "premium": "premium", "premium economy": "premium", "business": "business",
                "first": "first"}
 HELP = ("I look for cheap flights for you and send a message when a price is at or below your limit.\n"
-        "/new · start a new search\n/list · your searches\n/pause 2 · /resume 2 · /remove 2\n/cancel · stop what "
+        "/new · add a trip\n/list · your trips and the best fares\n/pause 2 · /resume 2 · /remove 2\n/cancel · stop what "
         "we're doing\nI only read prices. I never book or buy anything.")
-ADMIN_HELP = "\n\nMain Europe trip:\n/trips · best fares now\n/check 1 · look one up now\n/save 1 · follow it"
+ADMIN_HELP = "\n\nMain trip:\n/trips · best fares now\n/check 1 · look one up now\n/save 1 · follow it"
 STEPS = ["from", "to", "trip", "dates", "stay", "cabin", "pax", "max", "confirm"]
 QUESTIONS = {
     "from": ("Where from? Airport codes, e.g. MEL (up to 3: MEL, AVV).", None),
@@ -131,10 +131,10 @@ def step(state: dict | None, text: str, today: dt.date) -> tuple[dict | None, st
 
 def list_text(items: list) -> str:
     if not items:
-        return "You have no searches yet. /new to add one."
+        return "You have no trips yet. /new to add one."
     out = []
     for i, w in enumerate(items, 1):
-        res = [f"cash ≈A${w.meta['best_cash_pp']:,.0f}" if w.meta.get("best_cash_pp") else None,
+        res = [f"A${w.meta['best_cash_pp']:,.0f} each, {w.meta.get('best_cash_detail') or ''}" if w.meta.get("best_cash_pp") else None,
                f"points ≈A${w.meta['best_award_pp']:,.0f}" if w.meta.get("best_award_pp") else None]
         res = " · ".join(x for x in res if x) or "not found yet"
         out.append(f"{i}. {'⏸ ' if w.status == 'paused' else ''}{'/'.join(w.origins)}→{'/'.join(w.dests)} "
@@ -151,11 +151,11 @@ def _person_by_chat(folks: dict, chat_id: str):
     return None
 
 
-def trips_text(agent, n: int = 5) -> tuple[str, list[dict]]:
+def trips_text(trip, n: int = 5) -> tuple[str, list[dict]]:
     """The best real trips for the main journey, one per route, numbered for /check."""
-    from . import fareview, itinerary
+    from . import cabins, fareview, itinerary
     seen, out = set(), []
-    for t in fareview.collect(agent)["returns"]:
+    for t in fareview.collect(trip)["returns"]:
         route = (t["from"], t["to"], t["home_from"])
         if route not in seen:
             seen.add(route)
@@ -167,12 +167,13 @@ def trips_text(agent, n: int = 5) -> tuple[str, list[dict]]:
              for i, t in enumerate(out, 1)]
     if not lines:
         return "No real fare fits your dates and stops yet.", []
-    return "Best business trips right now, per person:\n" + "\n".join(lines) + "\n\n/check 1 · look the price up now\n/save 1 · follow it", out
+    return f"Best {cabins.name(trip.prefs()['cabin'])} trips right now, per person:\n" + "\n".join(lines) + "\n\n/check 1 · look the price up now\n/save 1 · follow it", out
 
 
 def handle(v, settings, msg: dict, convo: dict) -> None:
     """One incoming private message."""
     from . import notify, people
+    from .config import load_settings
     from .webapp import change_watch
     chat, text = msg.get("chat") or {}, (msg.get("text") or "").strip()
     if chat.get("type") != "private" or not text:
@@ -197,11 +198,11 @@ def handle(v, settings, msg: dict, convo: dict) -> None:
     if cmd in ("/help", "/start"):
         return reply(HELP + (ADMIN_HELP if who.admin else ""))
     if cmd in ("/trips", "/check", "/save") and who.admin:
-        from . import fareview
+        from . import fareview, trips
         from .agent import Agent
-        agent = Agent(settings, dry_run=True)
+        trip = trips.main_trip(Agent(load_settings(), dry_run=True))  # read again: settings change while the bot runs
         if cmd == "/trips":
-            answer, shown = trips_text(agent)
+            answer, shown = trips_text(trip)
             convo["trips:" + cid] = [t["key"] for t in shown]  # so numbers mean the list they last saw
             return reply(answer)
         try:
@@ -213,11 +214,11 @@ def handle(v, settings, msg: dict, convo: dict) -> None:
             return reply(f"Which one? Send /trips first, then e.g. {cmd} 1.")
         if cmd == "/save":
             try:
-                return reply(fareview.set_mark(agent, key, "star"))
+                return reply(fareview.set_mark(trip, key, "star"))
             except ValueError as e:
                 return reply(f"Not saved: {e}.")
         reply("Checking with the sellers. This takes up to a minute.")
-        return reply(fareview.check_now(agent, key))
+        return reply(fareview.check_now(trip, key))
     if cmd == "/list":
         return reply(list_text(mine))
     if cmd in ("/pause", "/resume", "/remove"):
@@ -238,6 +239,7 @@ def handle(v, settings, msg: dict, convo: dict) -> None:
     if meta:
         w = watches.parse("x", {**meta, "owner": who.name})
         title = f"{who.name} · {'-'.join(w.origins)} to {'-'.join(w.dests)} · {w.depart[0][:7]} · {w.cabin}"
+        meta = {**meta, "id": watches.new_id(f"{title}{time.time()}"), "name": title.split(" · ", 1)[1]}
         from .vault import slug
         v.write("watch", slug(title), {**meta, "owner": who.name}, f"# {slug(title)}\n\nSearch for [[{who.name}]], "
                 "set up in Telegram.\n")

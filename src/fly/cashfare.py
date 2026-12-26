@@ -8,9 +8,8 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass, field
 
+from . import cabins
 from .evaluate import band
-
-BUSINESS = {"business class", "business", "first class", "first"}
 
 
 @dataclass
@@ -44,11 +43,13 @@ def stay_days(out_date: str, back_date: str | None) -> int | None:
     return (dt.date.fromisoformat(back_date[:10]) - dt.date.fromisoformat(out_date[:10])).days
 
 
-def mixed_cabin(segments: list[dict], min_minutes: int = 180) -> bool:
-    """True if any segment longer than min_minutes is not business/first (short feeder hops are tolerated)."""
+def mixed_cabin(segments: list[dict], want: str = "business", min_minutes: int = 180) -> bool:
+    """True if any segment longer than min_minutes is below the wanted cabin (short feeder hops are tolerated)."""
+    if want == "economy":
+        return False
     for s in segments:
-        cabin = str(s.get("cabin") or "").strip().lower()
-        if not cabin or not s.get("minutes") or (cabin not in BUSINESS and s["minutes"] > min_minutes):
+        got = cabins.rank(s.get("cabin"))
+        if got is None or not s.get("minutes") or (got < cabins.ORDER.index(want) and s["minutes"] > min_minutes):
             return True
     return False
 
@@ -123,10 +124,10 @@ def assess(f: Fare, rules: dict, prefs: dict) -> Assessment:
             flags.append(f"⚠️ returns {back_off} days outside preferred dates")
     if not f.verified:
         blocking.append("unverified (feed/LLM price)")
-    if not f.segments or mixed_cabin(f.segments):
-        blocking.append("mixed cabin (economy on a long segment)")
-    if f.pax != 2:
-        blocking.append("priced for 1 traveller")
+    if not f.segments or mixed_cabin(f.segments, prefs.get("cabin", "business")):
+        blocking.append("mixed cabin (a lower class on a long segment)")
+    if f.pax != prefs.get("pax", 2):
+        blocking.append("priced for another number of travellers")
 
     b = band(per_dir, rules)
     # soft preferences never drop a fare; out-of-preference fares only push when they are urgent-cheap

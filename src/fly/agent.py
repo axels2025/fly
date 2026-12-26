@@ -22,6 +22,7 @@ from pathlib import Path
 import frontmatter
 
 from . import (
+    cabins,
     dashboard,
     fx,
     ignav,
@@ -98,11 +99,11 @@ def _save(path: Path, post: frontmatter.Post) -> None:
 
 
 def _state(name: str, default):
-    return store.read(STATE / f"{name}.json", default)
+    return store.read(store.locate(STATE, name), default)
 
 
 def _set_state(name: str, value) -> None:
-    store.write(STATE / f"{name}.json", value)
+    store.write(store.locate(STATE, name), value)
 
 
 def _day(d: str) -> str:
@@ -175,8 +176,41 @@ class Agent:
         self.dry_run = dry_run
         self.log: list[str] = []
         self.pushes = 0
+        self.family_turn = False
+        itinerary.set_home(self.home())
 
     # ------------------------------------------------------------ vault views
+    def home(self) -> tuple:
+        """Where the travellers live: departures from here need no feeder flight."""
+        note = self.v.read("strategy", "Decision Rules")
+        return tuple((note.metadata if note else {}).get("home_airports") or itinerary.HOME)
+
+    def party(self) -> dict:
+        """Class and travellers of the main trip, from the Goal notes."""
+        g = next(iter(sorted(self.goals(), key=lambda g: not g.get("outbound_window"))), {})
+        pax, kids = int(g.get("pax") or 2), int(g.get("children") or 0)
+        return {"cabin": cabins.clean(g.get("cabin")), "adults": max(1, pax - kids), "children": kids, "pax": pax}
+
+    def trip_text(self) -> str:
+        """The main trip in one sentence, for prompts and headings."""
+        p, r = self.party(), self.rules()
+        w = {k: g[k] for g in self.goals() for k in ("outbound_window", "return_window") if g.get(k)}
+        when = ", ".join(f"{word} between {w[k][0]} and {w[k][1]}" for k, word in
+                         (("outbound_window", "leaving"), ("return_window", "home")) if k in w)
+        return (f"{cabins.travellers(p['adults'], p['children'])} in {cabins.name(p['cabin'])} class from "
+                f"{itinerary.city(self.home()[0])} (or {itinerary.region(self.au_airports())}) to "
+                f"{itinerary.region(self.europe_airports())} and back, {when}, "
+                f"staying {r.get('min_stay_days', 150)}-{r.get('max_stay_days', 180)} days")
+
+    def stops_text(self) -> str:
+        s = itinerary.stop_rules(self.rules())
+        n, places = int(s["max_stops"]), s["stopover_airports"] or []
+        text = "direct flights only" if n == 0 else f"at most {n} stop{'s' if n > 1 else ''} per direction of up to {s['max_wait_hours']} hours"
+        if n and places:
+            where = "any city" if "ANY" in places else ", ".join(dict.fromkeys(itinerary.city(c) for c in places))
+            text += f", or {s['min_stopover_hours']}-{s['max_stopover_hours']} hours in {where}"
+        return text
+
     def rules(self) -> dict:
         return self.v.read("strategy", "Decision Rules").metadata
 
@@ -186,7 +220,7 @@ class Agent:
         return {k: float(v or 0) for k, v in m.items()} if isinstance(m, dict) and m else dict.fromkeys(EU_HUBS, 0.0)
 
     def au_airports(self) -> dict[str, float]:
-        """Australian/NZ airports we can use (Decision Rules). Always A$0: the travellers find their own flight
+        """Departure airports we can use (Decision Rules). Always A$0: the travellers find their own flight
         between home and another departure airport, so it is mentioned with the trip but never priced."""
         m = self.rules().get("au_airports")
         return dict.fromkeys(m if isinstance(m, dict) and m else AU, 0.0)
@@ -333,21 +367,21 @@ class Agent:
                 f"\n# CAPABILITIES\nseats.aero key present: {secrets.has('seatsaero', 'api_key')}")
 
     # ------------------------------------------------------------ planner
-    PLANNER_SYSTEM = """You are the planning brain of 'fly', an agent that finds the cheapest way for 2 people to fly
-business class Melbourne to Europe in April and home in September 2027. Compare full-trip costs for two
+    PLANNER_SYSTEM = """You are the planning brain of 'fly', an agent that finds the cheapest way to make this trip:
+<TRIP>. Compare full-trip costs for all travellers
 equally across cash, rewards and combinations. Research airline and specialist cash sales, companion fares,
 confirmed upgrades, transfer bonuses, hotel conversions, stopover awards and discounted redemptions. Record
 time-sensitive cash deals with restrictions and source URLs as leads. Never assume seats or pricing. No credit cards.
-Each direction must be ONE booking between Australia and Europe: never pair an Australia-Asia ticket or award with a
-separate Asia-Europe one. Stops are up to 6 hours, or 24-48 hours in Bangkok, Singapore, Hanoi or the Middle East.
-Put cash fares first: at least one research action per run should look for bookable, dated business returns with a
-150-180 day stay (fare rules, maximum stay, agency fares), unless nothing new can be learned.
+Each direction must be ONE booking all the way: never pair a ticket or award to a city on the way with a separate one
+onwards. Stops: <STOPS>.
+Put cash fares first: at least one research action per run should look for bookable, dated returns in that class
+with that stay (fare rules, maximum stay, agency fares), unless nothing new can be learned.
 You are proactive: decide what to look at next to make progress, using memory (journal, sources, programs, awards).
-Priorities: (1) know award space for 2 in business; (2) know the current price to buy points in each program that
+Priorities: (1) know award space for everyone in that class; (2) know the current price to buy points in each program that
 has that space (base price and any promo, in the program's currency); (3) find promos/bonuses/sales early;
 (4) learn each relevant program's purchase caps (per transaction / per year, per account) and its promo history
 (how often buy-points promos recur and at what price) — purchases are often spread over several promos and
-both travellers' accounts, so cadence knowledge decides 'buy now' vs 'wait'; (5) discover new sources and avenues. Fill missing URLs and missing buy prices via research.
+the travellers' accounts, so cadence knowledge decides 'buy now' vs 'wait'; (5) discover new sources and avenues. Fill missing URLs and missing buy prices via research.
 Available actions (max 6 per run, of which at most 2 research), as JSON objects:
  Source checks and award sweeps run automatically. Do not schedule them.
  {"action":"research","question":"...","purpose":"..."}     -- web search; use to find buy-points prices, promo pages,
@@ -357,8 +391,11 @@ Available actions (max 6 per run, of which at most 2 research), as JSON objects:
 Never propose purchases or bookings. Prefer cheap, high-yield actions. Don't repeat research done in the last 2 days
 unless something changed. Return {"thinking":"<2-4 sentences>","actions":[...]}."""
 
+    def planner_system(self) -> str:
+        return self.PLANNER_SYSTEM.replace("<TRIP>", self.trip_text()).replace("<STOPS>", self.stops_text())
+
     def plan(self) -> dict:
-        return llm.chat_json(self.s, self.PLANNER_SYSTEM, self.context(), role="planner")
+        return llm.chat_json(self.s, self.planner_system(), self.context(), role="planner")
 
     # ------------------------------------------------------------ actions
     def act(self, a: dict) -> str:
@@ -572,7 +609,7 @@ If nothing relevant, return {"offers":[]}."""
         if refused:
             return f"research skipped ({refused}): {question[:80]}"
         q = (
-            f"Context: two Australians want business class Australia<->Europe (Apr 2027 out, Sep 2027 back) "
+            f"Context: Australians want this trip: {self.trip_text()}, "
             f"at the lowest complete price with cash, points or both, no credit cards. Today is {dt.date.today()}.\n"
             f"Known program titles: {', '.join(self.programs())}\nQuestion: {question}\nPurpose: {purpose}"
         )
@@ -656,6 +693,7 @@ If nothing relevant, return {"offers":[]}."""
             return "award_sweep skipped: no seats.aero key"
         rows: list[dict] = []
         unknown = []
+        party = self.party()
         for g in self.goals():
             if g.get("outbound_window"):
                 a, b = [str(x) for x in g["outbound_window"]]
@@ -670,10 +708,10 @@ If nothing relevant, return {"offers":[]}."""
             while str(lo) <= b:
                 nxt = (lo.replace(day=1) + dt.timedelta(days=32)).replace(day=1)
                 hi = min(b, str(nxt - dt.timedelta(days=1)))
-                items = seatsaero.cached_search(sorted(orig_set), sorted(dest_set), str(lo), hi, max_pages=10)
+                items = seatsaero.cached_search(sorted(orig_set), sorted(dest_set), str(lo), hi, cabins=party["cabin"], max_pages=10)
                 if getattr(items, "truncated", False):
                     self.v.journal(f"⚠️ award search {lo} to {hi} hit the page limit: some seats are missing")
-                found = seatsaero.business_with_seats(items, pax=g.get("pax", 2), unknown=unknown)
+                found = seatsaero.business_with_seats(items, pax=party["pax"], unknown=unknown, letter=cabins.SEATS[party["cabin"]])
                 direction = "out" if g.get("outbound_window") else "back"
                 seatsaero.save_snapshot(f"{direction}-{str(lo)[:7]}", found)
                 rows += found
@@ -749,7 +787,7 @@ If nothing relevant, return {"offers":[]}."""
     def _apply_real_taxes(self, journeys, top_n=12):
         """Screen with the cheapest complete priced option. The comparator retains every option."""
         from .cash import recent
-        cache = _state("trip_detail_cache", {})
+        cache, party = _state("trip_detail_cache", {}), self.party()
         now = _now()
         for i,j in enumerate(journeys):
             for leg in j.legs:
@@ -778,8 +816,8 @@ If nothing relevant, return {"offers":[]}."""
                     det = {"at": now.isoformat(timespec="seconds"), "updated": leg.updated, "options": []}
                     for trip in data.get("data", []):
                         if (
-                            trip.get("Cabin") != "business"
-                            or (trip.get("RemainingSeats") or 0) < 2
+                            trip.get("Cabin") != party["cabin"]
+                            or (trip.get("RemainingSeats") or 0) < party["pax"]
                             or not trip.get("MileageCost")
                             or trip.get("MixedCabinPct")
                             or not trip.get("AvailabilitySegments")
@@ -796,7 +834,7 @@ If nothing relevant, return {"offers":[]}."""
                 fits = [o for o in det.get("options", []) if not itinerary.stop_problem(o["flights"], self.stop_rules())]
                 if not fits:
                     why = [itinerary.stop_problem(o["flights"], self.stop_rules()) for o in det.get("options", [])]
-                    leg.blocked = why[0] if why else "no all-business flights with two seats"
+                    leg.blocked = why[0] if why else f"no flights fully in {cabins.name(party['cabin'])} with {cabins.party(party['pax'])} seats"
                 else:
                     best = min(
                         fits,
@@ -844,7 +882,7 @@ If nothing relevant, return {"offers":[]}."""
         if stay < 0:
             reason = "The return leaves before the outbound arrives."
         else:
-            reason = f"Those dates mean {stay} days in Europe ({_day(o.arrive_date)} → {_day(b.depart_date)})"
+            reason = f"Those dates mean {stay} days there ({_day(o.arrive_date)} → {_day(b.depart_date)})"
             if hi < stay <= bargain:
                 reason += (f": over {hi}. Up to {bargain} is only allowed when the return is a bargain "
                            f"(≤A${bargain_max:,.0f}), and this one is A${b.total_pp:,.0f}.")
@@ -879,21 +917,21 @@ If nothing relevant, return {"offers":[]}."""
                 for t, (_, post) in self.programs().items()}
 
     def _write_award_note(self, rows, journeys: list[Journey], unpriced, pairs: list[RoundTrip] | None = None) -> None:
-        rules = self.rules()
+        rules, party = self.rules(), self.party()
         parts = [
             (
-                f"# Award Space Latest\n\nSwept {_now():%Y-%m-%d %H:%M} — {len(rows)} business legs with ≥2 seats.\n"
-                "Indicative estimates only. See [[Trip comparison]] for current matches. Each trip is one booking Australia↔Europe, "
-                "with stops of up to 6 hours or 24–48 hours in a stopover city. Total = Σ(points × buy price + taxes) per person. Unknown taxes use the program's typical tax, or A$600. Plus getting from the "
-                "European airport to DE/NL/Paris (see `europe_airports` "
-                "in [[Decision Rules]]). Flights within Australia are not included.\n"
+                f"# Award Space Latest\n\nSwept {_now():%Y-%m-%d %H:%M} — {len(rows)} {cabins.name(party['cabin'])} legs with ≥{party['pax']} seats.\n"
+                "Indicative estimates only. See [[Trip comparison]] for current matches. Each trip is one booking per direction. "
+                f"Stops: {self.stops_text()}. " "Total = Σ(points × buy price + taxes) per person. Unknown taxes use the program's typical tax, or A$600. Plus getting on from the "
+                "arrival airport (see `europe_airports` "
+                "in [[Decision Rules]]). Your own flights to the departure city are not included.\n"
             )
         ]
         parts.append("\n## Points vs cash — best per direction (A$ pp, all-in)\n" + self.overview_table(journeys)
                      + "\n\nCash details: [[Cash Fares Latest]].")
         r = self.rules()
         parts.append(f"\n## Wider-window estimates · {r.get('min_stay_days',150)}–{r.get('max_stay_days',180)} days\n")
-        parts.append("| total A$ pp | in a typical points sale | days in Europe | outbound | return | not known yet |\n|---|---|---|---|---|---|")
+        parts.append("| total A$ pp | in a typical points sale | days there | outbound | return | not known yet |\n|---|---|---|---|---|---|")
         sales = self.sale_prices()
         for p in pairs or []:
             flag = " ⚠️ stretch (bargain)" if p.bargain_stretch else ""
@@ -906,7 +944,7 @@ If nothing relevant, return {"offers":[]}."""
         for direction in ("outbound", "return"):
             js = [j for j in journeys if j.direction == direction][:25]
             parts.append(f"\n## {direction.title()} — cheapest complete journeys\n")
-            parts.append("| total A$ pp | band | legs | seats | funding (2 pax, 2 accounts) |\n|---|---|---|---|---|")
+            parts.append("| total A$ pp | band | legs | seats | funding (one account each) |\n|---|---|---|---|---|")
             info = self.funding_info()
             for j in js:
                 legs = "<br>".join(f"{leg.route} {leg.date} · [[{leg.program}]] · {leg.points_pp:,} pts × "
@@ -916,7 +954,7 @@ If nothing relevant, return {"offers":[]}."""
                     legs += f"<br>+ A${j.ground_pp:,.0f} pp positioning ({j.positioning})"
                 legs += j.own_flight
                 seats = min(leg.seats for leg in j.legs)
-                fund = "<br>".join(f.line() for f in funding_plan(j, info))
+                fund = "<br>".join(f.line() for f in funding_plan(j, info, party["pax"], party["pax"]))
                 parts.append(f"| {j.total_pp:,.0f} | {band(j.total_pp, rules) or '—'} | {legs} | {seats} | {fund} |")
         for direction in ("outbound", "return"):
             parts.append(f"\n## {direction.title()} — actual flights of the top 5 (local times)\n")
@@ -944,7 +982,8 @@ If nothing relevant, return {"offers":[]}."""
     # ------------------------------------------------------------ notifications
     def same_flight_ref(self, j=None, rt=None):
         return sameflight.exact(
-            _state("cash_verified", {}).values(), [j] if j else [rt.out, rt.back], self.s.raw["trip"]["fresh_hours"]
+            _state("cash_verified", {}).values(), [j] if j else [rt.out, rt.back], self.s.raw["trip"]["fresh_hours"],
+            self.party()["cabin"], self.party()["pax"]
         )
 
     def _push(self, title: str, msg: str, priority: str) -> None:
@@ -1067,7 +1106,7 @@ If nothing relevant, return {"offers":[]}."""
                 if mine:
                     best.append(min(mine, key=lambda j: j.total_pp))
             if not best:
-                row["why"] = "no business seats for 2 in your dates via this program"
+                row["why"] = "no seats for everyone in your dates and class via this program"
                 out.append(row)
                 continue
             b = min(best, key=lambda j: j.total_pp)
@@ -1157,9 +1196,9 @@ If nothing relevant, return {"offers":[]}."""
                  else f"fly daily: {len(offers)} new offers, none reach the target")
         body = [f"# Daily digest {today}\n",
                 (f"{len(offers)} new offers seen today across {len(rows)} programs. Each program is judged on the "
-                f"**cheapest complete business trip for 2** it could pay for, from the latest award sweep, at its "
+                f"**cheapest complete trip for everyone** it could pay for, from the latest award sweep, at its "
                 f"indicative points price and taxes, sometimes estimated. 🟢 target: return ≤ A${rules.get('green_return_max_aud_pp', 5000):,} pp "
-                f"(≈ A${rules['notify_max_aud_pp']:,} each way); a normal cash business return is "
+                f"(≈ A${rules['notify_max_aud_pp']:,} each way); a normal cash return in this class is "
                 f"A${(rules.get('cash_business_return_range_aud_pp') or [7000, 12000])[0]:,}–"
                 f"{(rules.get('cash_business_return_range_aud_pp') or [7000, 12000])[1]:,} pp.\n")]
         if fresh:
@@ -1208,7 +1247,8 @@ If nothing relevant, return {"offers":[]}."""
         cands, _ = self._candidates(rows)
         info = self.funding_info()
         lines = []
-        push = ["Best price per person, without flights within Australia:"]
+        party = self.party()
+        push = ["Best price per person, without your own flights to the departure city:"]
         best_dir: dict[str, Journey] = {}
         scored = self.scored_journeys(cands)
         for direction in ("outbound", "return"):
@@ -1218,7 +1258,7 @@ If nothing relevant, return {"offers":[]}."""
                 gap = j.total_pp - rules["notify_max_aud_pp"]
                 verdict = "check price and funding" if gap <= 0 else f"🟡 A${gap:,.0f} above"
                 lines.append(f"### {direction.title()}: ≈ A${j.total_pp:,.0f} pp ({verdict})\n{j.describe()}\n" +
-                             "\n".join(f"- {f.line()}" for f in funding_plan(j, info)))
+                             "\n".join(f"- {f.line()}" for f in funding_plan(j, info, party["pax"], party["pax"])))
                 best_dir[direction] = j
                 ref = self.same_flight_ref(j)
                 disc = (
@@ -1243,7 +1283,7 @@ If nothing relevant, return {"offers":[]}."""
             why = self.round_trip_gap(best_dir, r0, lo, hi, int(rules.get("bargain_stay_days", 190)),
                                       float(rules.get("high_max_aud_pp", 2500)))
             lines.insert(0, f"### Best round trip: ≈ A${r0.total_pp:,.0f} pp for both directions, {r0.stay_days} days "
-                            f"in Europe" + (" ⚠️ stretch (bargain return)" if r0.bargain_stretch else "")
+                            f"there" + (" ⚠️ stretch (bargain return)" if r0.bargain_stretch else "")
                             + f"\n- Out: {r0.out.describe()}\n- Back: {r0.back.describe()}" + (f"\n\n{why}" if why else ""))
             dot = "Estimate"
             ref = self.same_flight_ref(rt=r0)
@@ -1264,7 +1304,7 @@ If nothing relevant, return {"offers":[]}."""
         lines += ["## Current trip watch", *watch, "See [[Trip comparison]] for current complete prices."]
         from . import fares
         book = CashWatcher(self).best_fares()[:3]
-        real = [f"💵 {fares.describe(f)}" + ("" if fares.proven(f) else " · ⚠️ business not confirmed") for f in book] or ["No real cash fare fits the dates and stops yet."]
+        real = [f"💵 {fares.describe(f)}" + ("" if fares.proven(f) else f" · ⚠️ {cabins.name(party['cabin'])} not confirmed") for f in book] or ["No real cash fare fits the dates and stops yet."]
         lines += ["## Best real cash fares", *real]
         push = ["**Best real cash returns** (dated, one ticket):", *real, *watch[:4], ""] + push
         soon = []
@@ -1415,7 +1455,7 @@ Return {"close":[{"title":"<exact>","reason":"..."}],
         return f"promo alerts: {', '.join(p.program for p in new)}"
 
     def best_case(self) -> str:
-        """Cheapest full-business return in the trip windows at today's prices, and at every program's
+        """Cheapest return in the wanted class in the trip windows at today's prices, and at every program's
         typical and best-ever sale prices (sales rarely coincide). Saved for the dashboard."""
         rules = self.rules()
         goals = {("out" if g.get("outbound_window") else "back"): g for g in self.goals()}
@@ -1460,10 +1500,12 @@ Return {"close":[{"title":"<exact>","reason":"..."}],
         lock.write_text(str(os.getpid()))
         try:
             self.v.journal("🛫 run started")
+            self._safe(self.check_profile, "class and travellers")
             # Mandatory: award sweep when overdue and possible.
             sa = self.sources().get("Seats.aero award search")
             if sa and "Seats.aero award search" in self.overdue_sources() and secrets.has("seatsaero", "api_key"):
                 self._safe(self.award_sweep, "award_sweep")
+            self._safe(self.whose_turn, "turn")
             if secrets.has("serpapi", "api_key") or ignav.available(self.s):
                 from .cash import CashWatcher
                 self._safe(lambda: CashWatcher(self).run(), "cash_fares")
@@ -1496,6 +1538,19 @@ Return {"close":[{"title":"<exact>","reason":"..."}],
             return "\n".join(self.log)
         finally:
             lock.unlink(missing_ok=True)
+
+    def check_profile(self) -> str:
+        """The class or party may have been edited in Obsidian since the last run."""
+        from .main_settings import sync_profile
+        sync_profile(self)
+        return f"searching for {cabins.travellers(self.party()['adults'], self.party()['children'])}, {cabins.name(self.party()['cabin'])}"
+
+    def whose_turn(self) -> str:
+        """All trips share one search allowance. With family trips waiting, every other run is theirs."""
+        from . import trips
+        self.family_turn = trips.is_family_turn(self)
+        _set_state("scan_turn", {"last": "family" if self.family_turn else "main"})
+        return "date searches this run: " + ("family trip" if self.family_turn else "main trip")
 
     def _safe(self, fn, label: str) -> None:
         try:

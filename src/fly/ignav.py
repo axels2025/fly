@@ -1,4 +1,6 @@
-"""Ignav fare API: cheap date grids and priced itineraries, for two adults in business, in AUD.
+"""Ignav fare API: cheap date grids and priced itineraries for the whole party, in AUD.
+
+Who travels and in which class comes in with the config: cfg["who"], from scan.who(prefs).
 
 The 1,000 free requests are a one-off allowance, not monthly. `total_cap` keeps fly inside it: going beyond it
 costs money, so only the human can raise the cap (config [ignav]). Every call is counted, failed ones included.
@@ -10,13 +12,20 @@ import datetime as dt
 
 import httpx
 
-from . import secrets, store
+from . import cabins, secrets, store
 from .config import ROOT
 
 BASE = "https://ignav.com/api/fares/"
 STATE = ROOT / "state"
 DEFAULTS = {"enabled": True, "total_cap": 950, "daily_cap": 28, "run_cap": 4, "manual_daily_cap": 12, "third_party": True}
 MANUAL = "check-"  # run ids of checks asked for in the app or on Telegram: their own daily allowance
+
+
+def who(cfg: dict) -> dict:
+    """The part of a request that describes the travellers. Default: two adults in business, up to two stops."""
+    w = {"adults": 2, "children": 0, "cabin": "business", "max_stops": 2, **(cfg.get("who") or {})}
+    out = {"adults": w["adults"], "cabin_class": cabins.IGNAV[w["cabin"]], "max_stops": max(0, min(2, w["max_stops"]))}
+    return out | ({"children": w["children"]} if w["children"] else {})
 
 
 class IgnavLimit(RuntimeError):
@@ -88,9 +97,7 @@ def dates(origin: str, dest: str, lo: str, hi: str, stay: int | None, cfg: dict,
         "origin": origin,
         "destination": dest,
         "departure_date_range": {"start": lo, "end": hi},
-        "adults": 2,
-        "cabin_class": "business",
-        "max_stops": 2,
+        **who(cfg),
         "market": "AU",
     }
     if stay:
@@ -127,17 +134,18 @@ def _segments(leg: dict) -> list[dict]:
 
 def itineraries(legs: list[tuple[str, str, str]], cfg: dict, run_id: str) -> list[dict]:
     """Priced whole trips, cheapest first. legs: (origin, dest, date), one per direction, on one ticket."""
+    party = who(cfg)
+    stops = party.pop("max_stops")
     body = {
-        "legs": [{"origin": o, "destination": d, "departure_date": day, "max_stops": 2} for o, d, day in legs],
-        "adults": 2,
-        "cabin_class": "business",
+        "legs": [{"origin": o, "destination": d, "departure_date": day, "max_stops": stops} for o, d, day in legs],
+        **party,
         "market": "AU",
         "allow_third_party": bool(cfg["third_party"]),
     }
     out = []
     for it in _post("search", body, cfg, run_id).get("itineraries") or []:
         price = _aud(it.get("price"))
-        if price and it.get("cabin_class") == "business" and len(it.get("legs") or []) == len(legs):
+        if price and it.get("cabin_class") == party["cabin_class"] and len(it.get("legs") or []) == len(legs):
             out.append(
                 {
                     "id": it.get("ignav_id"),
@@ -153,7 +161,7 @@ def seller(ignav_id: str, n_legs: int, cfg: dict, run_id: str, cabin=None) -> di
     """Who sells this exact trip as one booking, and for how much. None = nobody does, so the price isn't real.
 
     cabin(url) judges a link: links known to be partly economy are skipped, and at the same price (within 1%) a link
-    that shows business on every flight wins."""
+    that shows the wanted cabin on every flight wins."""
     try:
         data = _post("booking-links", {"ignav_id": ignav_id}, cfg, run_id)
     except IgnavLimit:
@@ -175,4 +183,4 @@ def seller(ignav_id: str, n_legs: int, cfg: dict, run_id: str, cabin=None) -> di
         found = [x for x in found if x["cabin"] != "mixed"]
     low = min((x["price"] for x in found), default=0)
     close = [x for x in found if x["price"] <= 1.01 * low]
-    return min(close, key=lambda x: (x.get("cabin") != "business", x["price"]), default=None)
+    return min(close, key=lambda x: (x.get("cabin", "unknown") == "unknown", x["price"]), default=None)

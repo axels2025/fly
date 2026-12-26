@@ -1,4 +1,4 @@
-"""Scan every departure date and stay length for one-ticket Australia–Europe business returns (Ignav).
+"""Scan every departure date and stay length for real one-booking trips (Ignav), for any trip fly looks after.
 
 Each run splits its requests between routes named in new sale posts, routes not checked lately, and more stay
 lengths on the cheapest routes so far. The cheapest dates are then opened to see the actual flights.
@@ -11,22 +11,45 @@ real fares (same flight out with other return dates, other gateways on the same 
 import datetime as dt
 import itertools
 
-from . import fares, ignav, itinerary
+from . import cabins, fares, ignav, itinerary
 
 EUROPE = ["FRA", "AMS", "CDG", "MUC", "BER", "DUS", "MAD", "BUD", "IST", "LHR", "VIE", "MXP",
           "FCO", "BCN", "ZRH", "PRG", "WAW", "BRU", "CPH", "ATH", "ARN", "HEL", "LIS", "DUB"]
 AUSTRALIA = ["SYD", "PER", "BNE", "ADL"]
+# Fine to use, but long-haul fares there are found from the big airports nearby. Searched only when asked for by name.
+SMALL = {"HAM", "CGN", "STR", "NUE", "HAJ", "LEJ", "BRE", "DTM", "FMO", "NRN", "DRS", "FKB", "EIN", "RTM", "GRQ", "MST",
+         "ORY", "LUX", "CRL", "LGW", "STN", "MAN", "BSL", "GVA", "OSL", "AVV", "CBR", "OOL", "AKL", "WLG", "CHC"}
 RESCAN_DAYS, RECHECK_DAYS, KEEP_DAYS = 7, 3, 14
 SAVED_DAYS = 1  # trips saved in the app are looked at daily, and so are fares under the target
 MISS = 1.6  # a date with no trip that fits counts as this much dearer than listed
 
 
+def who(prefs):
+    """Travellers and class for the fare service."""
+    return {"adults": prefs.get("adults", 2), "children": prefs.get("children", 0), "cabin": prefs.get("cabin", "business"),
+            "max_stops": prefs.get("max_stops", 2)}
+
+
+def config(w):
+    return {**ignav.config(w.a.s), "who": who(w.prefs())}
+
+
+def starts(airports, prefs):
+    """(home airport, the other departure cities worth searching). Home is where no feeder flight is needed."""
+    order = [c for c in dict.fromkeys([*prefs.get("home", ["MEL"]), "MEL", *AUSTRALIA, *airports]) if c in airports]
+    big = [c for c in order if c not in SMALL] or order
+    return big[0] if big else None, big[1:]
+
+
 def routes(w):
     au, eu = w.a.au_airports(), w.a.europe_airports()
-    main = [p for p in dict.fromkeys([*w.cfg["gateways"], *EUROPE]) if p in eu]
-    out = [f"MEL-{p}" for p in main]
+    if w.cfg.get("every_route"):  # a family trip: a short list of airports, all of them wanted
+        return [f"{a}-{p}" for p in eu for a in au]
+    main = [p for p in dict.fromkeys([*w.cfg["gateways"], *EUROPE, *(x for x in eu if x not in SMALL)]) if p in eu]
+    home, cities = starts(au, w.prefs())
+    out = [f"{home}-{p}" for p in main] if home else []
     out += [r for r in w.cfg.get("alternates", []) if r.split("-")[0] in au and r.split("-")[1] in eu]
-    out += [f"{a}-{p}" for p in main[:3] + [x for x in ("MAD", "LHR") if x in eu] for a in AUSTRALIA if a in au]
+    out += [f"{a}-{p}" for p in main[:3] + [x for x in ("MAD", "LHR") if x in eu] for a in cities]
     return list(dict.fromkeys(out))
 
 
@@ -44,9 +67,16 @@ def spread(lo, hi):
 
 
 def windows(prefs, stay, today):
-    """Departure windows of at most 31 days in which both dates fit the trip."""
-    delta = dt.timedelta(days=stay)
+    """Departure windows of at most 31 days in which both dates fit the trip. No stay = one way."""
     a, b = map(dt.date.fromisoformat, prefs["out_window"])
+    if stay is None:
+        lo, hi, out = max(a, today + dt.timedelta(days=1)), min(b, today + dt.timedelta(days=328)), []
+        while lo <= hi:
+            end = min(hi, lo + dt.timedelta(days=30))
+            out.append((str(lo), str(end)))
+            lo = end + dt.timedelta(days=1)
+        return out
+    delta = dt.timedelta(days=stay)
     c, d = map(dt.date.fromisoformat, prefs["back_window"])
     # Fares are on sale about 329 days ahead (departure) and 365 days ahead (return).
     lo = max(a, c - delta, today + dt.timedelta(days=1))
@@ -62,7 +92,9 @@ def windows(prefs, stay, today):
 def tasks(w, log, best, leads, now):
     """Ordered scan jobs. log: 'route|stay|start' → last scan time."""
     prefs, today = w.prefs(), now.date()
-    stays = spread(prefs["min_stay"] + 1, prefs["max_stay"] + 1)  # counted from departure, arriving a day later
+    # Counted from departure. Long flights arrive a day later; for a short range same-day arrival is covered too.
+    first = prefs["min_stay"] + (prefs["max_stay"] - prefs["min_stay"] >= 5)
+    stays = [None] if prefs.get("oneway") else spread(first, prefs["max_stay"] + 1)
     last = {}
     for k, at in log.items():
         r = k.split("|")[0]
@@ -112,8 +144,11 @@ def neighbours(book, grid, checked, prefs, rules, now, hidden=(), top=3):
     A low fare depends on cheap seats on the long flights. If they were there once, they are often there with
     another return date, to another gateway, or with a feeder flight from another Australian city."""
     old = (now - dt.timedelta(days=RESCAN_DAYS)).isoformat()
-    free = [p for p in ("FRA", "AMS", "CDG") if p in prefs["positioning"]]
-    home, *cities = [c for c in ("MEL", *AUSTRALIA) if c in prefs["positioning"]] or [None]
+    if prefs.get("oneway"):
+        return []
+    pos = prefs["positioning"]
+    free = [p for p in prefs.get("near", ("FRA", "AMS", "CDG")) if p in pos]
+    home, cities = starts([c for c in prefs.get("starts", ("MEL", *AUSTRALIA)) if c in pos], prefs)
     lists = []
     for f in [f for f in fares.ranked(book, prefs, rules, hidden=hidden) if not f["jaw"]][:top]:
         o, d = f["route"].split("-")
@@ -157,7 +192,7 @@ def unchecked(grid, checked, prefs, now, hidden=()):
             continue
         route, out, back, _ = k.split(":")
         # 2% handicap per recent look, so one route with many similar dates can't take every lookup.
-        likely = fares.landed(route, g["price"] * real.get(route, usual), prefs)
+        likely = fares.landed(route, g["price"] * real.get(route, usual), prefs, bool(back))
         rank = likely * (1 + 0.02 * opened.get(route, 0))
         rows.append((rank, k, route, out, back, g["price"]))
     return sorted(rows)
@@ -166,12 +201,13 @@ def unchecked(grid, checked, prefs, now, hidden=()):
 def open_fare(w, cfg, book, route, out, back, now):
     """Look up the real flights for one date pair. Returns (cheapest fare that fits, reason when none does)."""
     o, d = route.split("-")
-    found = ignav.itineraries([(o, d, out), (d, o, back)], cfg, w.run_id)
+    legs = [(o, d, out), (d, o, back)] if back else [(o, d, out)]
+    found, want = ignav.itineraries(legs, cfg, w.run_id), w.prefs().get("cabin", "business")
     why, best, unsold, looks = "no flights offered", None, [], 0
     for it in found:
         if best and it["price"] >= best[0]["price"]:
             break
-        segs = [s for leg in it["legs"] for s in leg]
+        segs = [{**s, "leg": i} for i, leg in enumerate(it["legs"]) for s in leg]
         bad = fares.problem(segs, w.prefs(), back, w.r)
         if bad:
             why = bad if why == "no flights offered" else why
@@ -183,17 +219,19 @@ def open_fare(w, cfg, book, route, out, back, now):
         if looks == 3 or ignav.left(cfg, w.run_id) <= 0:
             break
         looks += 1
-        sale = ignav.seller(it["id"], 2, cfg, w.run_id, lambda url, segs=segs: fares.cabin(segs, url))
+        sale = ignav.seller(it["id"], len(legs), cfg, w.run_id, lambda url, segs=segs: fares.cabin(segs, url, want))
         if not sale:
             unsold.append(codes)
-            why = "nobody selling it in business at the listed price"
+            why = f"nobody selling it in {cabins.name(want)} at the listed price"
         elif not best or sale["price"] < best[0]["price"]:
             best = (sale, segs)
     if not best:
         return None, why
     sale, segs = best
-    source = f"https://www.google.com/travel/flights?q=business+class+{o}+to+{d}+{out}+return+{back}&curr=AUD"
-    f = fares.upsert(book, w.prefs(), route, out, back, sale["price"], segs, source, "Ignav", now)
+    klass = "" if want == "economy" else cabins.name(want).replace(" ", "+") + "+class+"
+    source = (f"https://www.google.com/travel/flights?q={klass}{o}+to+{d}+{out}"
+              + (f"+return+{back}" if back else "+one+way") + "&curr=AUD")
+    f = fares.upsert(book, w.prefs(), route, out, back or None, sale["price"], segs, source, "Ignav", now)
     f.update(seller=sale["name"], buy_url=sale["url"])
     return f, None
 
@@ -202,9 +240,10 @@ def check_one(w, state, save, key, now=None):
     """Look up one trip now, because a traveller asked. Returns (fare or None, message)."""
     now = now or dt.datetime.now()
     route, out, back, jaw = key.split(":")
-    if not back or jaw or not fares.allowed(route, w.a):
-        return None, "Only return trips from the same European airport can be checked here."
-    cfg, found = ignav.config(w.a.s), {}
+    prefs = w.prefs()
+    if bool(back) == bool(prefs.get("oneway")) or jaw or not fares.allowed(route, w.a):
+        return None, "Only return trips between this trip's airports can be checked here."
+    cfg, found = config(w), {}
     if ignav.left(cfg, w.run_id) < 2:
         return None, "No checks left today. fly keeps some requests for its own searches."
     try:
@@ -214,14 +253,14 @@ def check_one(w, state, save, key, now=None):
     # Read again just before writing: the search above can take a minute.
     book, checked, stamp = state("best_fares", {}), state("scan_checked", {}), now.isoformat(timespec="seconds")
     before = book[key]["total"] if key in book else None
-    before = before and fares.landed(route, before, w.prefs())
+    before = before and fares.landed(route, before, prefs, bool(back))
     if fare:
-        fares.upsert(book, w.prefs(), route, out, back, fare["total"], fare["segments"], fare["source"], "Ignav", now)
+        fares.upsert(book, prefs, route, out, back or None, fare["total"], fare["segments"], fare["source"], "Ignav", now)
         book[key].update(seller=fare["seller"], buy_url=fare["buy_url"])
         pp = book[key]["landed_pp"]
         change = "" if before is None or before == pp else f", {'down' if pp < before else 'up'} from A${before:,.0f}"
         note = f"A${pp:,.0f} per person{change}, sold by {fare['seller']}."
-        note += "" if fares.proven(book[key]) else " Business is not confirmed on every flight."
+        note += "" if fares.proven(book[key]) else f" {cabins.LABEL[prefs.get('cabin', 'business')]} is not confirmed on every flight."
     else:
         if key in book:
             book[key]["gone"] = stamp
@@ -235,7 +274,8 @@ def check_one(w, state, save, key, now=None):
 
 def run(w, state, save, now=None):
     now = now or dt.datetime.now()
-    cfg, prefs = ignav.config(w.a.s), w.prefs()
+    cfg, prefs = config(w), w.prefs()
+    returns = not prefs.get("oneway")
     n = ignav.left(cfg, w.run_id)
     if n <= 0:
         return "date scan: request cap reached"
@@ -257,7 +297,7 @@ def run(w, state, save, now=None):
         c = checked.get(k, {})
         if c.get("fits") is False:
             continue
-        best[route] = min(best.get(route, 1e9), fares.landed(route, c.get("fare") or g["price"], prefs))
+        best[route] = min(best.get(route, 1e9), fares.landed(route, c.get("fare") or g["price"], prefs, returns))
     leads = {}
     for d in state("sale_leads", {}).values():
         if not fares.allowed(d["route"], w.a):
@@ -281,12 +321,12 @@ def run(w, state, save, now=None):
                 continue
             log[job["key"]] = stamp
             for x in rows:
-                grid[fares.key(job["route"], x["outbound_date"], x["return_date"])] = {"price": x["price"], "at": stamp}
+                grid[fares.key(job["route"], x["outbound_date"], x.get("return_date"))] = {"price": x["price"], "at": stamp}
         # Known good fares first when their last look is getting old, then the cheapest unopened dates.
         old = (now - dt.timedelta(days=RECHECK_DAYS)).isoformat()
         daily = (now - dt.timedelta(days=SAVED_DAYS)).isoformat()
-        good = [f for f in fares.ranked(book, prefs, w.r, hidden=hidden) if not f["jaw"]]
-        target = float(w.r.get("green_return_max_aud_pp") or 0)
+        good = [f for f in fares.ranked(book, prefs, w.r, returns, hidden) if not f["jaw"]]
+        target = float(w.r.get("green_return_max_aud_pp" if returns else "notify_max_aud_pp") or 0)
         again = [f for f in good if f["last_checked"] < daily
                  and (f["landed_pp"] <= target or fares.key(f["route"], f["out"], f["back"]) in saved)]
         again = sorted(again, key=lambda f: f["last_checked"]) + [f for f in good[:3] if f["last_checked"] < old]

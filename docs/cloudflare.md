@@ -45,9 +45,9 @@ Then restart the web app: `uv run fly dashboard serve`. fly now also listens on 
 
 ## 5. Each family member
 1. On the People page, add them with their email address (and Telegram or email for messages).
-2. Send them `https://fly.<your-domain>`. They enter their email, then the code they receive, and see **My searches**.
+2. Send them `https://fly.<your-domain>`. They enter their email, then the code they receive, and see their **Trips**.
 
 ## Safety notes
 - Without step 3, fly's tunnel listener rejects everyone: no valid Access token, no entry. Still, never route the tunnel to port 8765 (the home-network listener).
-- Members only see and change their own searches. Admins (role `admin`) see the dashboard, settings and people.
+- Members only see and change their own trips, plus those shared with them. Admins (role `admin`) see the dashboard, settings and people.
 - To remove someone, delete their email from the Access policy and from their People note.

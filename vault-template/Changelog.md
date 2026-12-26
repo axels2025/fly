@@ -3,6 +3,21 @@ type: docs
 ---
 # Changelog
 
+## 2026-12-26 · Change anything about a trip, and an app for the whole family
+
+**Trip settings**
+- Everything about the main trip can now be changed on the **Trip settings** page: travel class (economy, premium economy, business, first), adults and children, home airport, departure airports, destinations, dates, length of stay, number of stops, waiting times, stopover cities and lengths, longest journey, airlines to avoid, and all price limits. City names work as well as airport codes.
+- **Prices are kept per class.** A class used for the first time starts with rough targets, so check them. Switching back brings back your own targets and the results found so far.
+- Class and travellers can't be changed while a search is running. fly says so, and you try again a few minutes later.
+- Points sales and sale pages are only followed closely for business class.
+
+**Family**
+- Everyone has their own sign-in: first name and own passcode. The person who runs fly adds people on the **Family** page and sends each a link that works once, for 7 days. Nobody can sign up without one.
+- The shared household passcode now belongs to the person who runs fly and opens no other account.
+- Everyone can add up to 6 trips with the same choices as the main trip. These trips now get the same search as the main one: real fares with flights, seller and total price, **When to fly**, **Check now**, **Save** and **Hide**.
+- People see only their own trips and those shared with them, and shared trips can't be changed. People who run fly see everything. The main trip can be shared too, with its fare alerts.
+- Family trips and the main trip take turns, and so do people. All trips share one search allowance, so while family trips are active, the main trip gets about half as many searches as before. Each family member can ask for 3 live looks a day.
+
 ## 2026-12-26 · Business only counts with proof, and honest points prices
 
 - **Business class needs evidence for every long flight:** the cabin Google Flights states, or the booking letters in the seller's link. Everything else is marked "business not confirmed" in the app, on Telegram and in the notes. Oman Air sells cheaper fares with economy between Australia and Asia, so a search for business is not proof.

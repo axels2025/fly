@@ -120,6 +120,7 @@ stops:  # strict: a trip that breaks these is left out (counted in [[Cash Fares 
   max_wait_hours: 6           # a connection up to this long is fine anywhere
   min_stopover_hours: 24      # anything longer must be a real city stop of at least this long…
   max_stopover_hours: 48      # …and at most this long
+  max_stops: 2                # per direction
   stopover_airports: [BKK, DMK, SIN, HAN, DOH, DXB, DWC, SHJ, AUH, MCT, BAH, KWI, RUH, JED, DMM, AMM]
 ---
 

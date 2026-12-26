@@ -100,7 +100,7 @@ Scope: fly stays on the owner's Mac, used by the household and family. No hostin
 ### Phase 7 — Settings page for the main trip
 - [x] The dashboard becomes a small local web app (Python standard library, no new dependencies). A **Trip settings** page edits: outbound and return windows, stay min/max, travellers, green targets, alert thresholds, sale-alert thresholds, gateways, alternates and via hubs.
 - [x] Where it saves: Goal notes and Decision Rules (frontmatter), and gateways/alternates/via in `config/settings.local.toml` (gitignored, merged at load). Each change is journalled and added to the Changelog automatically ("Sam changed return window: … → …").
-- [ ] The home airport (MEL) stays fixed for the main trip. Making it editable means removing about 36 hard-coded uses; that waits until it's needed.
+- [x] Everything is editable (2026-12-26): class, adults and children, home and departure airports, destinations, stops and stopovers, airlines, prices. Results are kept per class and party (`state/search/`), price targets per class (`money_by_class`).
 
 ### Phase 8 — People and flexible searches ("watches")
 - [x] `vault/People/<Name>.md`: role (admin or member), how to reach them (telegram or email), monthly search allowance. Telegram chat ids live in the Keychain, not the vault.
@@ -124,6 +124,11 @@ Scope: fly stays on the owner's Mac, used by the household and family. No hostin
 
 ### Phase 11 — Adding searches through Telegram
 - [x] A small background listener (launchd) for the bot. A guided `/new` conversation (from, to, dates, cabin, travellers, max price), plus `/list`, `/pause` and `/delete` for their own watches.
+
+### Phase 11b — One family app (2026-12-26)
+- [x] Personal passcodes and one-time sign-in links instead of one household passcode (`accounts.py`). No sign-up.
+- [x] Family trips use the main trip's fare engine (`trips.py`, `scan.py`, `fareview.py`) in any class, for any party, one way or return, with their own stop rules. They can be shared.
+- [x] Turns: every other run serves family trips, and people take turns, all within the one Ignav allowance.
 
 ### Phase 12 — For the main trip, then the rest
 - [ ] **Funding planner** (points per person per program vs. sales and caps, buy now or wait) and **sale calendar** (expected next sale from past sales).

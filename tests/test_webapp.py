@@ -1,7 +1,7 @@
 import pytest
 
+from fly import accounts, webapp
 from fly import settings_edit as S
-from fly import webapp
 
 NOTE = """---
 type: strategy
@@ -57,9 +57,9 @@ def test_changelog_entry_groups_by_day():
 
 
 def test_passcode_and_session_signing():
-    stored = webapp.hash_passcode("blue-kangaroo")
-    assert webapp.check_passcode("blue-kangaroo", stored) and not webapp.check_passcode("nope", stored)
-    assert not webapp.check_passcode("x", None)
+    stored = accounts.hash_passcode("blue-kangaroo")
+    assert accounts.check_passcode("blue-kangaroo", stored) and not accounts.check_passcode("nope", stored)
+    assert not accounts.check_passcode("x", None)
     key = b"k" * 32
     tok = webapp.sign("Mum B", key, now=1000)
     assert webapp.verify(tok, key, now=2000) == "Mum B"
@@ -72,14 +72,3 @@ def test_passcode_and_session_signing():
 def test_access_verifier_rejects_without_config_or_bad_token():
     assert webapp.AccessVerifier(None, None).email("x") is None
     assert webapp.AccessVerifier("team.cloudflareaccess.com", "aud").email(None) is None
-
-
-def test_watch_from_form():
-    f = {"from": ["mel"], "to": ["lhr, lgw"], "trip": ["return"], "depart_from": ["2027-06-01"],
-         "depart_to": ["2027-06-30"], "stay_min": ["14"], "stay_max": ["21"], "cabin": ["premium"], "pax": ["2"],
-         "max_price_aud_pp": ["2500"], "src_cash": ["on"], "title": [""]}
-    title, meta, bad = webapp.watch_from_form(f, "Mum")
-    assert bad == [] and meta["to"] == ["LHR", "LGW"] and meta["cabin"] == "premium" and meta["sources"] == ["cash"]
-    assert title == "Mum · MEL to LHR-LGW · 2027-06 · premium"
-    _, _, bad = webapp.watch_from_form({**f, "depart_to": ["2027-05-01"]}, "Mum")
-    assert bad == ["depart_to is before depart_from"]

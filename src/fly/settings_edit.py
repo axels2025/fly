@@ -1,4 +1,4 @@
-"""Edit the main trip's settings in place: Goal notes, Decision Rules (frontmatter) and config/settings.local.toml.
+"""Edit the main trip's settings in place (the fields themselves are in forms.py): Goal notes, Decision Rules (frontmatter) and config/settings.local.toml.
 
 Frontmatter is edited line by line so comments and key order in the notes survive (a YAML round-trip would drop
 them). Every change is journalled and logged in the Changelog by the caller.
@@ -13,36 +13,6 @@ import tomllib
 from pathlib import Path
 
 import yaml
-
-# field id → (where, key, kind). where: out | back (Goal notes), rules (Decision Rules), trip (settings.local.toml)
-FIELDS = {
-    "outbound_window": ("out", "outbound_window", "dates"),
-    "return_window": ("back", "return_window", "dates"),
-    "min_stay_days": ("rules", "min_stay_days", "int"),
-    "max_stay_days": ("rules", "max_stay_days", "int"),
-    "green_return_max_aud_pp": ("rules", "green_return_max_aud_pp", "int"),
-    "notify_max_aud_pp": ("rules", "notify_max_aud_pp", "int"),
-    "telegram_max_aud_pp": ("rules", "telegram_max_aud_pp", "int"),
-    "promo_alert_max_share_of_base": ("rules", "promo_alert_max_share_of_base", "float"),
-    "promo_alert_max_vs_best": ("rules", "promo_alert_max_vs_best", "float"),
-    "gateways": ("trip", "gateways", "codes"),
-    "alternates": ("trip", "alternates", "routes"),
-    "watch_return_pp": ("trip", "watch_return_pp", "int"),
-}
-LABELS = {
-    "outbound_window": "Outbound: earliest and latest departure",
-    "return_window": "Return: earliest and latest departure",
-    "min_stay_days": "Shortest stay (days)",
-    "max_stay_days": "Longest stay (days)",
-    "green_return_max_aud_pp": "🟢 Target: return per person (A$)",
-    "notify_max_aud_pp": "🟢 Target: one way per person (A$)",
-    "telegram_max_aud_pp": "Daily message lists trips up to (A$ pp one way)",
-    "promo_alert_max_share_of_base": "Sale alert when price ≤ this share of normal (0.6 = 60%)",
-    "promo_alert_max_vs_best": "…or within this factor of the best sale seen (1.15 = 15%)",
-    "gateways": "European gateways for cash searches",
-    "alternates": "Other routes to check (e.g. MEL-MUC)",
-    "watch_return_pp": "Cash watch: show returns up to (A$ pp)",
-}
 
 
 def parse_value(kind: str, raw) -> object:
@@ -94,6 +64,43 @@ def set_frontmatter(text: str, key: str, value) -> str:
     if not done:
         out.append(block)
     return "---\n" + "\n".join(out) + rest
+
+
+def _flow(v) -> str:
+    return yaml.safe_dump(v, default_flow_style=True, allow_unicode=True, width=10_000).strip().removesuffix("...").strip()
+
+
+def set_map(text: str, key: str, values: dict, drop: bool = True) -> str:
+    """Update a map such as `stops:` line by line. Lines whose value stays keep their comment and place.
+    drop=False leaves keys that are not in values alone."""
+    if not text.startswith("---\n"):
+        raise ValueError("note has no frontmatter")
+    end = text.index("\n---", 4)
+    head, rest = text[4:end].split("\n"), text[end:]
+    at = next((i for i, line in enumerate(head) if re.match(rf"{re.escape(key)}\s*:", line)), None)
+    if at is None:
+        head, at = [*head, f"{key}:"], len(head)
+    elif not re.match(rf"{re.escape(key)}\s*:\s*(#.*)?$", head[at]):  # written on one line, or empty as {}
+        old = yaml.safe_load(head[at]).get(key) or {}
+        head[at : at + 1] = [f"{key}:", *(f"  {k}: {_flow(v)}" for k, v in old.items())]
+    stop = at + 1
+    while stop < len(head) and head[stop].startswith((" ", "#")):
+        stop += 1
+    left, body = dict(values), []
+    for line in head[at + 1 : stop]:
+        m = re.match(r"\s+(['\"]?)([^'\":#]+)\1\s*:\s*(.*)$", line)
+        if not m:
+            body.append(line)
+            continue
+        k = m[2].strip()
+        if k not in left:
+            body += [] if drop else [line]
+            continue
+        new, old = left.pop(k), (yaml.safe_load(f"x: {m[3]}") or {}).get("x")
+        note = re.search(r"\s+#.*$", m[3])
+        body.append(line if new == old else f"  {k}: {_flow(new)}" + (note[0] if note else ""))
+    body += [f"  {k}: {_flow(v)}" for k, v in left.items()]
+    return "---\n" + "\n".join(head[: at + 1] + body + head[stop:]) + rest
 
 
 def _toml_value(v) -> str:

@@ -11,19 +11,17 @@ import re
 from html import escape
 from pathlib import Path
 
-from . import fareview, itinerary
+from . import cabins, fareview, itinerary, store
 from .appstyle import CSS, ICON, JS
 from .config import ROOT
 
 STATE = ROOT / "state"
 OUT = STATE / "dashboard" / "index.html"
-AU = {"MEL", "SYD", "ADL", "PER", "BNE", "CBR", "OOL", "HBA", "CNS", "DRW", "AKL"}
-AU_ORDER = ["MEL", "AVV", "SYD", "PER", "BNE", "ADL", "CBR", "OOL", "AKL", "WLG", "CHC"]
 PTS = re.compile(r"\(([^,()]+(?:\([^)]*\))?), ([\d,]+) pts\)")
 
 
 def _json(name, default):
-    p = STATE / f"{name}.json"
+    p = store.locate(STATE, name)
     try:
         return json.loads(p.read_text()) if p.exists() else default
     except json.JSONDecodeError:
@@ -59,34 +57,36 @@ def _allowance(agent) -> list[tuple[str, int, int]]:
 
 
 def collect(agent) -> dict:
-    rules = agent.rules()
+    from .cash import CashWatcher
+    rules, party, au = agent.rules(), agent.party(), set(agent.au_airports())
+    trip = CashWatcher(agent)
     programs = {t: post for t, (_, post) in agent.programs().items()}
     awards = _json("awards_latest", [])
     hb = _json("heartbeat", {})
     err = STATE / "last_error.txt"
     trips = []
     for r in _json("round_trip_best", [])[:8]:
-        need = points_needed(r.get("out", ""), r.get("back", ""))
+        need = points_needed(r.get("out", ""), r.get("back", ""), party["pax"])
         funding = []
         for prog, n in need.items():
             post = programs.get(prog) or {}
             cap = post.get("buy_cap_per_year")
             funding.append({"program": prog, "need": n, "cap": cap,
-                            "fits": None if not cap else n <= 2 * int(cap)})
+                            "fits": None if not cap else n <= party["pax"] * int(cap)})
         trips.append({**r, "funding": funding})
-    # the long sector to or from Australia is the scarce part; Europe–Asia legs are plentiful
-    pool = [a for a in awards if (a.get("seats") or 0) >= 2 and (a.get("origin") in AU) != (a.get("dest") in AU)]
+    pool = [a for a in awards if (a.get("seats") or 0) >= party["pax"] and (a.get("origin") in au) != (a.get("dest") in au)]
     goals = {("out" if g.get("outbound_window") else "back"): g for g in agent.goals()}
     win = {"out": goals.get("out", {}).get("outbound_window"), "back": goals.get("back", {}).get("return_window")}
 
     def inside(a):
-        w = win["out" if a.get("origin") in AU else "back"]
+        w = win["out" if a.get("origin") in au else "back"]
         return bool(w) and str(w[0])[:10] <= a.get("date", "") <= str(w[1])[:10]
     overdue, manual = agent.source_schedule()
     outside = sum(1 for a in pool if not inside(a))
     pool = [a for a in pool if inside(a)]
     pool.sort(key=lambda a: (a.get("points_pp") or 1e9, a.get("date", "")))
     return {
+        "party": party, "place": trip.title, "start": itinerary.region(au),
         "built": dt.datetime.now().isoformat(timespec="minutes"),
         "last_run": hb.get("last_run"),
         "last_error": (dt.datetime.fromtimestamp(err.stat().st_mtime).isoformat(timespec="minutes"),
@@ -100,7 +100,7 @@ def collect(agent) -> dict:
         "trips": trips,
         "best_case": _json("best_case", {}),
         "watch": _json("trip_watch", {}).get("lines", []),
-        "fares": fareview.collect(agent),
+        "fares": fareview.collect(trip),
         "allowance": _allowance(agent),
         "ignav_days": _json("ignav_usage", {}).get("days", {}),
         "needed": _json("price_needed", {}),
@@ -221,9 +221,9 @@ def render(d: dict) -> str:
     for t in d["trips"]:
         cls, icon, word = _status(t["total"], tr, watch_pp)
         fund = "<br>".join(
-            f'{escape(f["program"])}: {f["need"]:,} for two'
+            f'{escape(f["program"])}: {f["need"]:,} together'
             + ("" if f["cap"] is None else f' · cap {int(f["cap"]):,}/yr per account'
-               + (" ✅" if f["fits"] else " ⚠️ needs more than 2 accounts"))
+               + (" ✅" if f["fits"] else " ⚠️ needs more than one account each"))
             for f in t["funding"])
         trip_rows.append(
             f'<tr><td class="{cls}">{icon} {word}</td><td class="num"><b>{_money(t["total"])}</b></td><td class="num">{_money(t.get("sale"))}</td>'
@@ -255,34 +255,24 @@ def render(d: dict) -> str:
         f'<td class="small">{escape(x["trip"])}</td></tr>'
         for p, x in sorted(d["needed"].items(), key=lambda kv: -kv[1]["need"]))
 
-    fv = d["fares"]
-    lead = next((v for v in fv["returns"] if v["confirmed"]), fv["returns"][0] if fv["returns"] else None)
-    cards = "".join(fareview.card(v, tr, v is lead) for v in fv["returns"])
-    cards += "".join(fareview.card(v, d["target_oneway"]) for v in fv["oneways"])
-    cards += "".join(fareview.card(v, tr) for v in fv["hidden"])
-    codes = [c for c in AU_ORDER if any(v["from"] == c for v in [*fv["returns"], *fv["oneways"], *fv["hidden"]])]
-    dests = sorted({x[0][4:] for x in fv["days"]}, key=itinerary.city)
-    opt = lambda c: f'<option value="{c}">{escape(itinerary.city(c))}</option>'
-    first = dt.date.fromisoformat(fv["window"][0]) if fv["window"] else None
-    n = (dt.date.fromisoformat(fv["window"][1]) - first).days + 1 if first else 0
-    data = {"target": tr, "days": fv["days"], "dates": [str(first + dt.timedelta(days=i)) for i in range(n)],
-            "from": [c for c in AU_ORDER if any(x[0][:3] == c for x in fv["days"])],
-            "city": {c: itinerary.city(c) for x in fv["days"] for c in x[0].split("-")}}
+    fv, want, group = d["fares"], d["party"]["cabin"], cabins.party(d["party"]["pax"])
+    klass, lead = cabins.name(want), fareview.best(d["fares"])
+    fares_tab, days_tab, data = fareview.tabs(fv, tr, target_oneway=d["target_oneway"])
     if lead:
         gap = lead["pp"] - tr
-        head = f"The best {"confirmed business trip" if lead["confirmed"] else "trip"} is {_money(lead['pp'])} per person" + (", under your target" if gap <= 0 else f", {_money(gap)} above your target")
+        head = f"The best {f"confirmed {klass} trip" if lead["confirmed"] else "trip"} is {_money(lead['pp'])} per person" + (", under your target" if gap <= 0 else f", {_money(gap)} above your target")
     else:
         head = "No real fare fits your dates and stops yet"
-    near = next((v for v in fv["returns"] if v["from"] in itinerary.HOME), None)
-    unsure = lambda v: "" if v["confirmed"] else ", with business not confirmed on every flight"
+    near = next((v for v in fv["returns"] if v["from"] in itinerary.home()), None)
+    unsure = lambda v: "" if v["confirmed"] else f", with {klass} not confirmed on every flight"
     local = ""
     if lead and not lead["confirmed"]:
-        local = "<p>Business is not confirmed on every flight of this trip.</p>"
+        local = f"<p>{cabins.LABEL[want]} is not confirmed on every flight of this trip.</p>"
     elif lead and fv["returns"][0] is not lead:
         v = fv["returns"][0]
-        local = f"<p>{escape(itinerary.city(v['from']))} – {escape(itinerary.city(v['to']))} at {_money(v['pp'])} is cheaper, but business is not confirmed on every flight.</p>"
+        local = f"<p>{escape(itinerary.city(v['from']))} – {escape(itinerary.city(v['to']))} at {_money(v['pp'])} is cheaper, but {klass} is not confirmed on every flight.</p>"
     if lead and near and near is not lead:
-        local += f"<p>Leaving from Melbourne itself, the best is {_money(near['pp'])} per person to {escape(itinerary.city(near['to']))}{unsure(near)}.</p>"
+        local += f"<p>Leaving from {escape(itinerary.city(itinerary.home()[0]))} itself, the best is {_money(near['pp'])} per person to {escape(itinerary.city(near['to']))}{unsure(near)}.</p>"
     _, used, cap = d["allowance"][0]
     recent = [n for day, n in sorted(d["ignav_days"].items()) if day < str(dt.date.today())][-2:]
     pace = sum(recent) / len(recent) if recent else 0
@@ -303,34 +293,25 @@ def render(d: dict) -> str:
 </style></head><body data-csrf="<!--csrf-->"><main>
 <!--nav-->
 <header class="top"><h1>{head}</h1>
-<p>Business class for two, Australia to Europe and back, on one booking. Last search {_ago(d["last_run"])}.</p>{local}{trouble}
+<p>{cabins.LABEL[want]} for {group}, {escape(d["start"])} to {escape(d["place"])} and back, on one booking. Last search {_ago(d["last_run"])}.</p>{local}{trouble}
 {fareview.scale(lead and lead["pp"], tr, d["cash_range"])}</header>
 <div class="tabs" role="tablist" aria-label="Views">
 <button role="tab" data-tab="fares" aria-controls="t-fares">Trips</button><button role="tab" data-tab="days" aria-controls="t-days">When to fly</button>
 <button role="tab" data-tab="points" aria-controls="t-points">Points</button><button role="tab" data-tab="status" aria-controls="t-status">Status</button></div>
 
 <div class="tab" id="t-fares" role="tabpanel" aria-label="Trips">
-<div class="filters"><label>Leaving from<select id="f-from"><option value="">Anywhere</option>{"".join(opt(c) for c in codes)}</select></label>
-<label>Show<select id="f-kind"><option value="best">Best trip per route</option><option value="return">All return trips</option><option value="oneway">One-way tickets</option><option value="saved">Saved</option><option value="hidden">Hidden</option></select></label>
-<label>Sort by<select id="f-sort"><option value="pp">Price</option><option value="min">Travel time</option></select></label>
-<label class="chk"><input type="checkbox" id="f-wide"> Only wide-body jets on long flights</label></div>
-{cards}<p id="none" class="muted" hidden>Nothing here with these filters.</p><button id="more" class="ghost" hidden>Show all</button></div>
+{fares_tab}</div>
 
 <div class="tab" id="t-days" role="tabpanel" aria-label="When to fly">
-<section><h2>Cheapest return by departure day</h2>
-<p class="muted">Thousands of A$ per person. Underlined prices are real fares. The rest are listed prices, which usually turn out about {fv.get("usual", 0):.0%} higher. Pick a day to see its trips.</p>
-<div class="filters"><label>To<select id="d-to"><option value="">Anywhere in Europe</option>{"".join(opt(c) for c in dests)}</select></label></div>
-<div style="overflow-x:auto"><table class="grid" id="days"></table></div>
-<div class="key">{"".join(f'<span><i class="b{i}"></i>{x}</span>' for i, x in enumerate([f"up to {_money(tr)}", f"to {_money(tr + 1000)}", f"to {_money(tr + 2000)}", f"to {_money(tr + 3000)}", f"to {_money(tr + 5000)}", "more"], 1))}</div>
-<div id="picks" aria-live="polite"></div></section></div>
+{days_tab}</div>
 
 <div class="tab" id="t-points" role="tabpanel" aria-label="Points">
 <section><h2>Points sales running now</h2><div class="cards">{promo_html}</div></section>
 <section><h2>Best return trips with points</h2><p class="muted">Both prices assume you buy every point. {sale_text}If every program had its best-ever sale at once, the same seats would cost {_money(ever)} per person.</p>{trips}
-<p class="small muted">Assumes two accounts, one each. Check balances, limits and prices before buying points.</p></section>
+<p class="small muted">Assumes one account each. Check balances, limits and prices before buying points.</p></section>
 <section><h2>Points price needed to reach {_money(d["target_oneway"])} one way</h2>
 <table><tr><th>Program</th><th class="num">A$ per 1,000</th><th>For this trip</th></tr>{need_rows}</table></section>
-<section><details><summary>Award seats to and from Australia, two or more seats ({len(d["awards"])} lowest)</summary>
+<section><details><summary>Award seats to and from {escape(d["start"])}, {group} or more seats ({len(d["awards"])} lowest)</summary>
 <p class="small muted">Out {" to ".join(d["windows"]["out"] or ["?"])}, home {" to ".join(d["windows"]["back"] or ["?"])}. {d["awards_outside"]} more outside these dates are in Obsidian, Award Space Latest.</p>
 <table><tr><th>Date</th><th>Route</th><th>Program</th><th class="num">Points each</th><th class="num">Seats</th><th>Airlines</th></tr>{awards}</table></details></section>
 <section><details><summary>All programs: price per 1,000 points</summary>

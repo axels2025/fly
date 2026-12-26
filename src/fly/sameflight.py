@@ -11,7 +11,7 @@ def codes(airlines: str | list[str]) -> list[str]:
     return sorted({c for c in re.split(r"[^A-Z0-9]+", text.upper()) if len(c) == 2})
 
 
-def exact(records, journeys, hours):
+def exact(records, journeys, hours, want="business", pax=2):
     from .cash import recent
     from .cashfare import mixed_cabin
 
@@ -26,17 +26,17 @@ def exact(records, journeys, hours):
     options = []
     for f in records:
         if (
-            f["pax"] != 2
+            f["pax"] != pax
             or not f["verified"]
             or not recent(f["observed_at"], hours)
-            or mixed_cabin(f["segments"])
+            or mixed_cabin(f["segments"], want)
             or not all(x[0] for x in wanted)
         ):
             continue
         if wanted == [signature(s, "flight") for s in f["segments"]]:
             options.append(
                 {
-                    "price_pp": f["total_aud"] / 2 + sum(j.ground_pp for j in journeys),
+                    "price_pp": f["total_aud"] / pax + sum(j.ground_pp for j in journeys),
                     "trip": "return" if f["back_date"] else "one-way",
                     "airlines": f["carriers"],
                     "path": " → ".join([wanted[0][1]] + [x[2] for x in wanted]),
@@ -58,15 +58,15 @@ def discount_text(price_pp: float, ref: dict | None, rules: dict, directions: in
             )
         return (
             f"{abs(pct):.0f}% {word} the cash price of the same flights: {', '.join(ref['airlines'])} "
-            f"{ref['path']}, A${ref['price_pp']:,.0f} pp {ref['trip']} in business on Google Flights "
+            f"{ref['path']}, A${ref['price_pp']:,.0f} pp {ref['trip']} on Google Flights "
             f"({ref['dates']})"
         )
     bench = float(rules.get("cash_business_benchmark_aud_pp") or 4750) * directions
     lo, hi = rules.get("cash_business_return_range_aud_pp") or [7000, 12000]
     if short:
-        return f"≈{100 * (1 - price_pp / bench):.0f}% below a typical business fare (same flights not priced)"
+        return f"≈{100 * (1 - price_pp / bench):.0f}% below a typical fare (same flights not priced)"
     return (
-        f"≈{100 * (1 - price_pp / bench):.0f}% below a typical business "
+        f"≈{100 * (1 - price_pp / bench):.0f}% below a typical "
         f"{'return' if directions == 2 else 'one-way'} (A${bench:,.0f}; normal returns A${lo:,}–{hi:,}). "
         "Same flights not found on Google Flights, so this is a rough guide"
     )
@@ -102,6 +102,6 @@ def typical_text(price_pp: float, typical_pp: list | None) -> str:
     lo, hi = typical_pp
     mid = (lo + hi) / 2
     return (
-        f"{100 * (1 - price_pp / mid):.0f}% below what Google says this route usually costs in business "
+        f"{100 * (1 - price_pp / mid):.0f}% below what Google says this route usually costs in this class "
         f"(A${lo:,.0f}–{hi:,.0f} pp)"
     )

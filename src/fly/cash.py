@@ -11,7 +11,18 @@ from typing import TYPE_CHECKING, ClassVar
 
 import httpx
 
-from . import fares, ignav, itinerary, sales, scan, schedule, serpapi, store, verify
+from . import (
+    cabins,
+    fares,
+    ignav,
+    itinerary,
+    sales,
+    scan,
+    schedule,
+    serpapi,
+    store,
+    verify,
+)
 from .cashfare import Fare, assess
 from .config import ROOT
 
@@ -63,11 +74,11 @@ set price_aud null and cabin as stated). Max 10 deals. If nothing relevant, {"de
 
 
 def _state(name: str, default):
-    return store.read(STATE / f"{name}.json", default)
+    return store.read(store.locate(STATE, name), default)
 
 
 def _set_state(name: str, value) -> None:
-    store.write(STATE / f"{name}.json", value)
+    store.write(store.locate(STATE, name), value)
 
 
 def _observe(row: dict) -> None:
@@ -160,13 +171,37 @@ def cash_plans(segments: list[dict], rules: dict | None = None) -> list:
 
 
 class CashWatcher:
+    """The main trip: its rules, its searches and its saved results. Family trips have trips.FamilyTrip instead."""
+
+    main, id = True, "main"
+
     def __init__(self, agent: Agent):
         self.a = agent
         self.r = agent.rules()
-        self.cfg = agent.s.raw["trip"]
+        self.cfg = dict(agent.s.raw["trip"])
+        to = agent.europe_airports()
+        # Airports may have been taken off the trip since these lists were written.
+        self.cfg["gateways"] = [p for p in self.cfg["gateways"] if p in to] or list(to)[:3]
+        self.cfg["alternates"] = [r for r in self.cfg["alternates"] if self.one_ticket(r)]
         self._prefs = None
         self.run_id = dt.datetime.now().strftime("%Y%m%d%H%M%S")
         self.log: list[str] = []
+
+    @staticmethod
+    def get(name: str, default):
+        return _state(name, default)
+
+    @staticmethod
+    def put(name: str, value) -> None:
+        _set_state(name, value)
+
+    @property
+    def title(self) -> str:
+        return itinerary.region(self.a.europe_airports())
+
+    @property
+    def target(self) -> float:
+        return float(self.r.get("green_return_max_aud_pp", 5000))
 
     # ---------- config (all soft, editable in Decision Rules) ----------
     def caps(self, include_watches: bool = True) -> dict:
@@ -195,7 +230,14 @@ class CashWatcher:
         if self._prefs:
             return self._prefs
         goals = {("out" if g.get("outbound_window") else "back"): g for g in self.a.goals()}
+        party = self.a.party()
+        rules = itinerary.stop_rules(self.r)
         self._prefs = {
+            **party,
+            "home": list(self.a.home()),
+            "starts": list(self.a.au_airports()),
+            "near": list(dict.fromkeys(["FRA", "AMS", "CDG", *self.cfg["gateways"]])),
+            "max_stops": int(rules["max_stops"]),
             "out_window": schedule.window(goals.get("out", {}).get("outbound_window"), self.cfg["out_month"]),
             "back_window": schedule.window(goals.get("back", {}).get("return_window"), self.cfg["back_month"]),
             "min_stay": int(self.r.get("min_stay_days", 150)),
@@ -267,13 +309,13 @@ class CashWatcher:
 
     def _triggers(self, d):
         if d.get("price_aud") and d.get("price_basis") != "unknown":
-            pp = d["price_aud"] / (2 if d["price_basis"] == "total" else 1)
+            pp = d["price_aud"] / (self.prefs()["pax"] if d["price_basis"] == "total" else 1)
             if pp > self.cfg["watch_return_pp"] and not d.get("sale_ends"):
                 return
         origins = set(self.a.au_airports())
         europe = set(self.a.europe_airports())
         found = 0
-        for o in sorted(d["origins"] or ["MEL"], key=lambda x: x != "MEL"):
+        for o in sorted(d["origins"] or [itinerary.home()[0]], key=lambda x: x != itinerary.home()[0]):
             for dest in d["destinations"] or ["FRA"]:
                 if o in origins and dest in europe:
                     kind = "out" if d["trip"] == "oneway" else "rt"
@@ -308,8 +350,8 @@ class CashWatcher:
             "engine": "google_flights_calendar",
             "departure_id": o,
             "arrival_id": d,
-            "travel_class": {"pe": "2", "eco": "1"}.get(kind, "3"),
-            "adults": "2",
+            "travel_class": {"pe": "2", "eco": "1"}.get(kind, cabins.GOOGLE[self.prefs()["cabin"]]),
+            **verify.people(self.prefs()),
             "type": "2",
             "date_range_start": win[0],
             "date_range_end": win[1],
@@ -337,7 +379,7 @@ class CashWatcher:
             ago = now - dt.timedelta(days=self.sweep_days(w), hours=-2)  # 2h slack so 3-hourly runs don't drift
             seen = last.get(f"{w['kind']}:{w['route']}", "")
             if seen < ago.isoformat():
-                core = w["route"].startswith("MEL") or w["route"].endswith("MEL")
+                core = itinerary.home()[0] in w["route"].split("-")
                 due.append((self.sweep_days(w) > 7, not core, seen, w))
         return [w for *_, w in sorted(due, key=lambda t: t[:3])]
 
@@ -375,8 +417,8 @@ class CashWatcher:
             {
                 "engine": "google_flights_deals",
                 "departure_id": item["route"],
-                "travel_class": "3",
-                "adults": "2",
+                "travel_class": cabins.GOOGLE[prefs["cabin"]],
+                **verify.people(prefs),
                 "type": "1",
                 "outbound_date": ",".join(prefs["out_window"]),
                 "return_date": ",".join(prefs["back_window"]),
@@ -434,7 +476,7 @@ class CashWatcher:
         def landed(x):
             route = x.get("route", item["route"])
             multiplier = 2 if x.get("return_date") else 1
-            return x["price"] / 2 + multiplier * sum(
+            return x["price"] / self.prefs()["pax"] + multiplier * sum(
                 self.prefs()["positioning"].get(k, 0) for k in route.split("-")
             )
 
@@ -449,7 +491,7 @@ class CashWatcher:
             o, d = route.split("-")
             date = x["outbound_date"]
             fare = Fare(
-                "return" if k == "rt" else "oneway", o, d, date, x.get("return_date"), x["price"], 2, direction=k
+                "return" if k == "rt" else "oneway", o, d, date, x.get("return_date"), x["price"], prefs["pax"], direction=k
             )
             estimate = assess(fare, self.r, prefs)
             _observe(
@@ -459,7 +501,7 @@ class CashWatcher:
                     "out_date": date,
                     "back_date": fare.back_date,
                     "total_aud": fare.total_aud,
-                    "pax": 2,
+                    "pax": prefs["pax"],
                     "observed_at": stamp,
                     "verified": False,
                 }
@@ -489,7 +531,7 @@ class CashWatcher:
                         "verified": False,
                     }
                 if k == "eco":
-                    best[key]["median_pp"] = prices[len(prices) // 2]["price"] / 2
+                    best[key]["median_pp"] = prices[len(prices) // 2]["price"] / prefs["pax"]
             if k in ("eco", "pe"):
                 continue
             # Keep the expensive half of a viable asymmetric pair.
@@ -569,14 +611,14 @@ class CashWatcher:
     def run(self):
         if not all(self.prefs()[k] for k in ("out_window", "back_window")):
             return "cash: no active dates for this trip"
-        if not self.a.dry_run:
+        if not self.a.dry_run and self.prefs()["cabin"] == "business":  # the feeds are about business sales
             try:
                 self.poll_feeds()
             except Exception as exc:  # noqa: BLE001 - a broken feed must not suppress flight searches
                 self.log.append(f"Sale feeds failed ({type(exc).__name__})")
         scanning = ignav.available(self.a.s)
         note = ""
-        if scanning:
+        if scanning and not getattr(self.a, "family_turn", False):  # every other run belongs to a family trip, if any
             try:
                 note = scan.run(self, _state, _set_state) + " · "
                 self.queue_google_checks()
@@ -611,9 +653,9 @@ class CashWatcher:
             pending = [x for x in queue if x.get("retry", "") <= now.isoformat() and attempt_id(x) not in attempts]
 
             def priority(job):
-                limit = self.near_miss() * (2 if job["kind"] in ("rt", "jaw") else 1)
+                limit = self.near_miss() * (self.prefs()["pax"] if job["kind"] in ("rt", "jaw") else 1)
                 c = job.get("claim", {})
-                pp = (c.get("price_aud") or 1e9) / (2 if c.get("price_basis") == "total" else 1)
+                pp = (c.get("price_aud") or 1e9) / (self.prefs()["pax"] if c.get("price_basis") == "total" else 1)
                 return (
                     not (job.get("price", 1e9) <= limit or pp <= limit / 2),
                     not bool(job.get("claim")),
@@ -722,9 +764,9 @@ class CashWatcher:
             *schedule.warnings(health, now),
             f"Date scans used · {ignav.usage()['total']} of {ignav.config(self.a.s)['total_cap']} free requests",
             *self.log,
-            "## Best real fares · dated, one ticket, stops within the rules · per person, without flights within Australia",
+            "## Best real fares · dated, one ticket, stops within the rules · per person, without your own flights to the departure city",
             *self.fare_lines(),
-            "## Flight searches for two · AUD including both travellers, before positioning",
+            f"## Flight searches for {cabins.party(self.prefs()['pax'])} · AUD for everyone together, before positioning",
         ]
         for f in _state("cash_verified", {}).values():
             if recent(f["observed_at"], self.cfg["fresh_hours"]):
@@ -741,7 +783,7 @@ class CashWatcher:
                 if k.split(":")[0] in kinds and self.one_ticket(k.split(":")[1]):
                     status = "" if recent(v["at"], 48) else " · stale"
                     lines.append(
-                        f"- {k} {v['date']} {v.get('back') or ''} A${v['total']:,} for two · {v['at']}{status}"
+                        f"- {k} {v['date']} {v.get('back') or ''} A${v['total']:,} for {cabins.party(self.prefs()['pax'])} · {v['at']}{status}"
                     )
         covered = {
             (k.split(":")[1], a, b)

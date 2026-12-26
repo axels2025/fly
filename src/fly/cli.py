@@ -301,27 +301,36 @@ def telegram_listen(install: bool = typer.Option(False, help="Keep it running in
     telegram_bot.listen()
 
 
-web_app = typer.Typer(help="The web app: dashboard, searches, people, trip settings.", no_args_is_help=True)
+web_app = typer.Typer(help="The web app: trips, trip settings, family.", no_args_is_help=True)
 app.add_typer(web_app, name="web")
 
 
 @web_app.command("passcode")
-def web_passcode():
-    """Set the household passcode for signing in on the home network."""
-    from . import webapp
-    code = typer.prompt("New household passcode", hide_input=True, confirmation_prompt=True)
-    if len(code) < 6:
-        print("[red]Use at least 6 characters.[/red]")
+def web_passcode(name: str = typer.Argument(None, help="Whose passcode. Default: the person who runs fly.")):
+    """Set someone's passcode for signing in on the home network."""
+    from . import accounts, people
+    from .vault import Vault
+    folks = people.load(Vault(load_settings()))
+    name = name or people.primary_admin_name()
+    if name not in folks:
+        print("[red]Nobody with that name uses fly. Add them with `fly people add`.[/red]")
         raise typer.Exit(1)
-    secrets.set("web", "passcode", webapp.hash_passcode(code))
+    code = typer.prompt(f"New passcode for {name}", hide_input=True, confirmation_prompt=True)
+    try:
+        accounts.set_passcode(name, code)
+    except ValueError as e:
+        print(f"[red]Not saved: {e}.[/red]")
+        raise typer.Exit(1) from None
     print("[green]Passcode saved (hashed) in the Keychain.[/green]")
 
 
 @web_app.command("run")
 def web_run(port: int = 8765, lan: bool = typer.Option(True, help="Listen on the home network.")):
     """Run the web app in the foreground (`fly dashboard serve` keeps it running in the background)."""
-    from . import webapp
-    if not secrets.has("web", "passcode"):
+    from . import accounts, people, webapp
+    from .vault import Vault
+    people.load(Vault(load_settings()))
+    if not (secrets.has("web", "passcode") or accounts.ready(people.primary_admin_name() or "")):
         print("[yellow]No passcode yet: run `fly web passcode` first, or nobody can sign in.[/yellow]")
     webapp.serve(port, lan)
 

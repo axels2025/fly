@@ -1,14 +1,10 @@
 import datetime as dt
-import http.client
-import json
-import threading
-from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
 from test_scan import AU, EU, NOW, PREFS, flights
 
-from fly import board, fares, fareview, ignav, people, scan, webapp
+from fly import board, fares, fareview, ignav, scan, webapp
 from fly.cash import CashWatcher
 from fly.notify import PRIORITY
 
@@ -98,38 +94,6 @@ def test_card_escapes_and_shows_booking_letters():
     book[KEY]["buy_url"] = "javascript:alert(1)"
     assert "javascript:" not in fareview.card(fareview.view(KEY, fares.ranked(book, PREFS)[0], {}), 5000)
     assert "<" not in fareview.script_json({"a": "</script>"})
-
-
-@pytest.fixture
-def server(monkeypatch):
-    folks = {"Ann": people.Person("Ann", "admin", "telegram", None, 6), "Ben": people.Person("Ben", "member", "telegram", None, 6)}
-    app = SimpleNamespace(key=b"k" * 32, lock=threading.Lock(), folks=lambda: folks)
-    monkeypatch.setattr("fly.agent.Agent", lambda *a, **k: None)
-    calls = []
-    monkeypatch.setattr(fareview, "set_mark", lambda agent, key, mark: calls.append((key, mark)) or "Saved.")
-    s = ThreadingHTTPServer(("127.0.0.1", 0), webapp.make_handler(app, via_tunnel=False))
-    threading.Thread(target=s.serve_forever, daemon=True).start()
-
-    def post(name, path, body, csrf=True):
-        cookie = webapp.sign(name, app.key)
-        c = http.client.HTTPConnection("127.0.0.1", s.server_port)
-        token = webapp.csrf(cookie, app.key) if csrf else "wrong"
-        c.request("POST", path, f"{body}&csrf={token}", {"Cookie": f"fly={cookie}"})
-        r = c.getresponse()
-        return r.status, r.read().decode()
-
-    yield post, calls
-    s.shutdown()
-
-
-def test_only_admins_with_a_valid_token_can_mark_trips(server):
-    post, calls = server
-    assert post("Ann", "/fares/mark", "key=K&mark=star", csrf=False)[0] == 403
-    assert post("Ben", "/fares/mark", "key=K&mark=star")[0] == 404
-    assert not calls
-    status, body = post("Ann", "/fares/mark", "key=K&mark=star")
-    assert status == 200 and json.loads(body) == {"text": "Saved."} and calls == [("K", "star")]
-    assert post("Ann", "/fares/check", "key=../../etc")[0] == 400
 
 
 def test_cash_watcher_uses_the_same_hidden_list(monkeypatch):

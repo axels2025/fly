@@ -53,31 +53,31 @@ def trips(availability_id: str) -> dict:
     return _get(f"/trips/{availability_id}", {})
 
 
-def business_with_seats(items: list[dict], pax: int = 2, unknown: list | None = None) -> list[dict]:
-    """Flatten to the fields we care about: business space with >= pax seats."""
+def business_with_seats(items: list[dict], pax: int = 2, unknown: list | None = None, letter: str = "J") -> list[dict]:
+    """Flatten to the fields we care about: space with >= pax seats in one cabin (Y, W, J or F; business by default)."""
     rows = []
     for a in items:
-        if unknown is not None and a.get("JAvailable") and not a.get("JRemainingSeats"):
+        if unknown is not None and a.get(f"{letter}Available") and not a.get(f"{letter}RemainingSeats"):
             route = a.get("Route") or {}
             unknown.append(
                 {
                     "source": a["Source"],
                     "date": a["Date"],
-                    "points": a.get("JMileageCost"),
+                    "points": a.get(f"{letter}MileageCost"),
                     "route": f"{route.get('OriginAirport')}-{route.get('DestinationAirport')}",
                 }
             )
-        if not a.get("JAvailable") or (a.get("JRemainingSeats") or 0) < pax:
+        if not a.get(f"{letter}Available") or (a.get(f"{letter}RemainingSeats") or 0) < pax:
             continue
-        cost = int(a.get("JMileageCost") or 0)
+        cost = int(a.get(f"{letter}MileageCost") or 0)
         if cost <= 0:
             continue
         r = a.get("Route") or {}
         rows.append({
             "id": a["ID"], "source": a["Source"], "date": a["Date"],
             "origin": r.get("OriginAirport"), "dest": r.get("DestinationAirport"),
-            "points_pp": cost, "seats": a.get("JRemainingSeats"),
-            "airlines": a.get("JAirlines"), "direct": a.get("JDirect"),
+            "points_pp": cost, "seats": a.get(f"{letter}RemainingSeats"),
+            "airlines": a.get(f"{letter}Airlines"), "direct": a.get(f"{letter}Direct"),
             "updated": a.get("UpdatedAt"),
         })
     return rows
